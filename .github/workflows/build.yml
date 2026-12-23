@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.19
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.21
       - uses: astral-sh/setup-uv@v10.4.2
       - run: blood pkg fetch
       - run: tools/check.sh
