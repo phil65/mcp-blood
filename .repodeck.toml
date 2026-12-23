@@ -1,0 +1,76 @@
+#:schema https://raw.githubusercontent.com/phil65/repodeck/main/schema/repodeck.schema.json
+schema_version = 1
+
+[[watch]]
+name = "Model Context Protocol (MCP)"
+type = "github-release"
+repo = "modelcontextprotocol/modelcontextprotocol"
+pin_regex = { file = "tools/generate.py", pattern = '"2025-11-25", "([^"]+)"' }
+url = "https://modelcontextprotocol.io/specification/2026-07-28"
+code = ["schema/", "tools/generate.py", "schema.blood", "methods.blood"]
+playbook = "AGENTS.md"
+include_prereleases = false
+
+[[watch]]
+name = "MCP conformance suite"
+type = "github-release"
+repo = "modelcontextprotocol/conformance"
+prefix = "v"
+pin_regex = { file = "tools/conformance.py", pattern = 'SUITE = "([^"]+)"' }
+code = ["examples/", "tools/conformance.py"]
+playbook = "AGENTS.md"
+include_prereleases = false
+
+[[watch]]
+name = "MCP tasks extension"
+type = "github-commits"
+repo = "modelcontextprotocol/ext-tasks"
+branch = "main"
+paths = ["specification"]
+pin = "09781e83a0ff0367b7df591ceb21ad9562d0e229"
+code = ["tasks.blood", "client.blood"]
+playbook = "AGENTS.md#specs"
+
+[[watch]]
+name = "MCP authorization extensions"
+type = "github-commits"
+repo = "modelcontextprotocol/ext-auth"
+branch = "main"
+paths = ["specification"]
+pin = "7b5b697afaf985f029c25b70147c9689d75e0ab6"
+code = ["oauth.blood"]
+playbook = "AGENTS.md#specs"
+
+[[watch]]
+name = "Blood"
+type = "github-release"
+repo = "anomalyco/blood"
+prefix = "v"
+include_prereleases = true
+pin_regex = { file = "package.lock", pattern = 'refs/tags/([^"]+)"' }
+code = ["package.blood", "package.lock"]
+playbook = "AGENTS.md"
+
+[[tasks]]
+id = "check"
+name = "Every check, with the MCP conformance suite"
+kind = "verify"
+watch = "MCP conformance suite"
+cmd = "tools/check.sh"
+cadence = "14d"
+timeout = 900
+
+[[tasks]]
+id = "sync-spec"
+name = "Move to the latest MCP revision"
+kind = "sync"
+watch = "Model Context Protocol (MCP)"
+playbook = "AGENTS.md#updating-the-schema"
+prompt = "Update mcp-blood to the latest MCP specification revision following AGENTS.md, run tools/check.sh and update the Specs table."
+
+[[tasks]]
+id = "sync-blood"
+name = "Move to the latest Blood release"
+kind = "sync"
+watch = "Blood"
+prompt = "Move mcp-blood to the latest Blood release, apply its UPGRADE.md, run `blood pkg lock` and tools/check.sh."

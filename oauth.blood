@@ -1,0 +1,728 @@
+/// Logging in with OAuth, as the authorization part of MCP asks for it: finding the authorization
+/// server, registering, the login itself with PKCE, refreshing, and stepping up to more scopes. Also
+/// the extensions: client credentials, enterprise-managed authorization, workload identity
+/// federation and DPoP.
+namespace mcp
+
+const JWT_BEARER: str = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+const TOKEN_EXCHANGE: str = "urn:ietf:params:oauth:grant-type:token-exchange"
+
+/// On whose behalf the client asks for a token.
+@derive(std.Eq)
+pub enum Grant {
+    /// A user, who logs in with a browser: see [[ClientEvent.Authorize]].
+    User
+    /// The client itself, with [[OAuthConfig.client_id]] and a secret or key.
+    Client
+    /// This workload, with a JWT its platform issued.
+    Workload { assertion: str }
+    /// A user who has logged in at the company's identity provider, which gave `id_token`.
+    Enterprise { token_url: str, client_id: str, client_secret: Option<str>, id_token: str }
+}
+
+pub struct OAuthConfig {
+    /// What users read when they log in.
+    pub client_name: str
+    /// Where the browser goes after the login. [[await_redirect]] listens there.
+    pub redirect_uri: str = "http://127.0.0.1:8976/callback"
+    pub grant: Grant = .User
+    /// The `https` address of this client's metadata document, which then is its ID.
+    pub metadata_url: Option<str> = .None
+    /// The ID of a client that is registered already. Without one the client registers itself.
+    pub client_id: Option<str> = .None
+    pub client_secret: Option<str> = .None
+    /// The private key of a registered client, as PEM: P-256 or RSA.
+    pub client_key: Option<str> = .None
+    /// Which authorization server knows `client_id`. It is never sent to another one.
+    pub issuer: Option<str> = .None
+    /// More scopes than the server asks for.
+    pub scopes: Vec<str> = []
+    /// Binds tokens to a key of this client, so that a stolen one is useless.
+    pub dpop: bool = false
+    /// Allows authorization servers without TLS, and ones in private networks. Those on this
+    /// computer always are allowed.
+    pub allow_insecure: bool = false
+}
+
+/// A token and what goes with it. Keep it secret.
+@derive(std.Eq, std.Json)
+pub struct Tokens {
+    /// Who issued it.
+    pub issuer: str
+    pub access_token: str
+    pub refresh_token: Option<str> = .None
+    pub scopes: Vec<str> = []
+    /// Bound to the DPoP key.
+    pub bound: bool = false
+}
+
+/// What an authorization server calls this client.
+@derive(std.Eq, std.Json)
+pub struct Registration {
+    pub issuer: str
+    pub client_id: str
+    pub client_secret: Option<str> = .None
+    pub auth_method: Option<str> = .None
+}
+
+/// The login of one client at one server. To stay logged in, keep `tokens`, `registrations` and
+/// `dpop_key` somewhere safe, and put them back the next time.
+///
+/// Clients made with [[Client.share]] log in and refresh each on their own, so log in before.
+pub struct OAuth {
+    pub config: OAuthConfig
+    pub tokens: Option<Tokens>
+    pub registrations: Vec<Registration>
+    /// The private key for DPoP, 32 bytes. Made when needed.
+    pub dpop_key: Vec<u8>
+    priv nonce: Option<str>
+    /// An assertion that was refused. It is not tried again.
+    priv refused: str
+}
+
+pub fn OAuth.new(config: OAuthConfig) -> OAuth {
+    OAuth { config: config.clone(), tokens: .None, registrations: Vec.new(), dpop_key: Vec.new(), nonce: .None, refused: "" }
+}
+
+/// What the client found out about the authorization server.
+priv struct Place {
+    issuer: str
+    /// What the token is for.
+    resource: str
+    scopes: Vec<str>
+    authorize: str
+    token: str
+    register: Option<str>
+    /// The whole metadata document, or `{}`.
+    meta: str
+    /// Found in a document that has been checked.
+    known: bool
+}
+
+/// The headers that show a token to the server at `url`.
+priv fn token_headers(mut c: Client, verb: http.Method, url: str) -> Vec<(str, str)> needs { std.sys.Clock, std.sys.Random } {
+    let out: Vec<(str, str)> = Vec.new()
+    let .Some(o) = c.oauth else { return move out }
+    let .Some(t) = o.tokens else { return move out }
+    if t.bound {
+        out.push(("Authorization", "DPoP ${t.access_token}"))
+        out.push(("DPoP", dpop_proof(o.dpop_key, verb_name(verb), url, .Some(t.access_token.clone()), o.nonce)))
+    } else { out.push(("Authorization", "Bearer ${t.access_token}")) }
+    move out
+}
+
+priv fn verb_name(verb: http.Method) -> str {
+    match verb {
+        .Get => "GET"
+        .Delete => "DELETE"
+        _ => "POST"
+    }
+}
+
+/// Remembers a nonce the server wants from now on.
+priv fn set_nonce(mut c: Client, nonce: str) {
+    let .Some(o) = c.oauth else { return }
+    let next = o.clone()
+    next.nonce = .Some(nonce.clone())
+    c.oauth = .Some(move next)
+}
+
+/// Reacts to a 401 or 403: afterwards there is another token, or this fails.
+priv fn authorize<S>(mut c: Client, status: u16, challenge: str, nonce: Option<str>, first: bool, mut state: S, on: (mut S, move ClientEvent) -> Reply)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Tls, http.HostLookup } fails { CallError } {
+    let .Some(held) = c.oauth else { fail CallError.Unauthorized { why: challenge.clone() } }
+    let o = held.clone()
+    let url = c.url.clone()
+    let legacy = !(c.config.era is .Stateless)
+    let r: Result<(), CallError> = try log_in(mut o, url, legacy, status, challenge, nonce, first, mut state, on)
+    // Registrations stay valid when the login fails.
+    c.oauth = .Some(move o)
+    if move r is .Err(e) { fail e }
+}
+
+priv fn denied(why: str) -> CallError { .Unauthorized { why: why.clone() } }
+
+priv fn log_in<S>(mut o: OAuth, url: str, legacy: bool, status: u16, challenge: str, nonce: Option<str>, first: bool, mut state: S, on: (mut S, move ClientEvent) -> Reply)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Tls, http.HostLookup } fails { CallError } {
+    if nonce is .Some(n) {
+        let stale = challenge.contains("use_dpop_nonce") && o.nonce != .Some(n.clone())
+        o.nonce = .Some(n.clone())
+        if stale && o.tokens.is_some() { return }
+    }
+    let local = is_local(url) || o.config.allow_insecure
+    let place = find_place(o, url, legacy, challenge, local)?
+
+    let had: Vec<str> = if o.tokens is .Some(t) { t.scopes.clone() } else { Vec.new() }
+    let wanted: Vec<str> = o.config.scopes.clone()
+    let asked: Vec<str> = if challenge_param(challenge, "scope") is .Some(s) { words(s) } else if status == 401 { place.scopes.clone() } else { Vec.new() }
+    for s in asked { if !wanted.contains(s) { wanted.push(s.clone()) } }
+    // What was granted before stays part of it, or stepping up for one thing would lose another.
+    for s in had { if !wanted.contains(s) { wanted.push(s.clone()) } }
+
+    if o.tokens is .Some(t) {
+        let same = t.issuer == place.issuer
+        if status == 403 && same {
+            let more = false
+            for s in wanted { if !had.contains(s) { more = true } }
+            if !more { fail denied("the server wants more than its scopes give: $challenge") }
+        }
+        if status == 401 && same && first && t.refresh_token is .Some(refresh) {
+            let form: Vec<(str, str)> = [("grant_type", "refresh_token"), ("refresh_token", refresh.clone()), ("resource", place.resource.clone())]
+            let who = client_for(mut o, place, [], local)?
+            let r: Result<Tokens, CallError> = try ask_token(mut o, place, place.token, who, form, had, local)
+            if move r is .Ok(fresh) {
+                let next = fresh.clone()
+                if next.refresh_token.is_none() { next.refresh_token = .Some(refresh.clone()) }
+                o.tokens = .Some(move next)
+                return
+            }
+        }
+    }
+    o.tokens = .None
+    if o.config.dpop && o.dpop_key.len() != 32 { o.dpop_key = new_key()? }
+
+    let form: Vec<(str, str)> = Vec.new()
+    let used: Option<str> = .None
+    let grant = o.config.grant.clone()
+    // Before registering: a client that registers names the scopes it wants.
+    if grant is .User && !wanted.contains("offline_access") && list(place.meta, "scopes_supported").contains("offline_access") { wanted.push("offline_access") }
+    let who = client_for(mut o, place, wanted, local)?
+    match grant {
+        .User => {
+            let (code, verifier) = ask_user(o, place, who, wanted, mut state, on)?
+            form.push(("grant_type", "authorization_code"))
+            form.push(("code", code))
+            form.push(("redirect_uri", o.config.redirect_uri.clone()))
+            form.push(("code_verifier", verifier))
+        }
+        .Client => form.push(("grant_type", "client_credentials"))
+        .Workload { assertion } => {
+            if o.refused == assertion { fail denied("the authorization server has refused this assertion before") }
+            used = .Some(assertion.clone())
+            form.push(("grant_type", JWT_BEARER.clone()))
+            form.push(("assertion", assertion.clone()))
+        }
+        .Enterprise { token_url, client_id, client_secret, id_token } => {
+            form.push(("grant_type", JWT_BEARER.clone()))
+            form.push(("assertion", exchange(place, token_url, client_id, client_secret, id_token, wanted, local)?))
+        }
+    }
+    if !(grant is .User) && !(grant is .Enterprise { .. }) && wanted.len() > 0 { form.push(("scope", std.text.join(wanted, " "))) }
+    form.push(("resource", place.resource.clone()))
+    let r: Result<Tokens, CallError> = try ask_token(mut o, place, place.token, who, form, wanted, local)
+    match move r {
+        .Ok(t) => o.tokens = .Some(t.clone())
+        .Err(e) => {
+            if used is .Some(a) { o.refused = a.clone() }
+            fail e
+        }
+    }
+}
+
+// --- Finding the authorization server -----------------------------------------------------------
+
+/// A parameter of a `WWW-Authenticate` header, from whichever challenge has it.
+priv fn challenge_param(header: str, name: str) -> Option<str> {
+    let b: [u8] = header
+    let at: u64 = 0
+    while at < b.len() {
+        // A name, or a scheme or token.
+        let from = at
+        while at < b.len() && !is_break(b[at]) { at += 1 }
+        let word = std.text.ascii_lower_str(header[from..at].clone())
+        while at < b.len() && b[at] == ' ' { at += 1 }
+        if at < b.len() && b[at] == '=' && word != "" {
+            at += 1
+            while at < b.len() && b[at] == ' ' { at += 1 }
+            let value = std.bytes.Bytes.new()
+            if at < b.len() && b[at] == '"' {
+                at += 1
+                while at < b.len() && b[at] != '"' {
+                    if b[at] == '\\' && at + 1 < b.len() { at += 1 }
+                    value.push_bytes(b[at..at + 1])
+                    at += 1
+                }
+                at += 1
+            } else {
+                let start = at
+                while at < b.len() && b[at] != ',' && b[at] != ' ' { at += 1 }
+                value.push_bytes(b[start..at])
+            }
+            if word == name { return .Some(value.to_str() ?? "") }
+        } else if at < b.len() && (b[at] == ',' || b[at] == '=' || b[at] == '"') { at += 1 }
+    }
+    .None
+}
+
+priv fn is_break(b: u8) -> bool { b == ' ' || b == ',' || b == '=' || b == '"' }
+
+priv fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for w in s.split(" ") { if w != "" { out.push(w.clone()) } }
+    move out
+}
+
+/// A member that is an array of strings.
+priv fn list(json: str, key: str) -> Vec<str> { (try std.json.decode<Vec<str>>(json_field(json, key) ?? "[]")).ok() ?? [] }
+
+priv fn is_local(url: str) -> bool {
+    let u: Option<std.url.Url> = (try std.url.parse(url)).ok()
+    if u is .Some(x) {
+        let origin = x.origin()
+        for host in ["://localhost", "://127.0.0.1", "://[::1]"] {
+            if origin.ends_with(host) || origin.contains("$host:") { return true }
+        }
+    }
+    false
+}
+
+/// Refuses addresses that would show secrets to the network.
+priv fn safe(url: str, local: bool) -> str fails { CallError } {
+    if url.starts_with("https://") || (local && url.starts_with("http://")) { return url.clone() }
+    fail denied("not a safe address for logging in: $url")
+}
+
+priv struct Answer {
+    status: u16
+    body: str
+    nonce: Option<str>
+}
+
+priv fn fetch(verb: http.Method, url: str, headers: [(str, str)], body: Option<str>, local: bool) -> Answer
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { CallError } {
+    let to = safe(url, local)?
+    let r: http.ClientRequest = try {
+        let q = http.ClientRequest.new(verb, to).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: 60_000, idle_ms: 30_000 })
+        q = q.with_header("Accept", JSON_TYPE)?
+        if body is .Some(text) { q = q.with_text_body(text) }
+        for (name, value) in headers { q = q.with_header(name, value)? }
+        move q
+    } catch { e => fail denied("invalid header: $e") }
+    // Redirects are not followed: a secret must not go anywhere else.
+    let config = http.StreamConfig { allow_http: local, allow_private_ips: local, max_body_bytes: .Some(4_194_304) }
+    let s: http.HttpStream = try { http.HttpStream.open(r, config)? } catch { e => fail network(e) }
+    let status = s.status()
+    let nonce: Option<str> = s.header("DPoP-Nonce")
+    let text: Result<str, http.ClientError> = try s.read_all_text()
+    http.HttpStream.close(move s)
+    match move text {
+        .Ok(b) => Answer { status, body: b.clone(), nonce }
+        .Err(e) => fail network(e)
+    }
+}
+
+/// A metadata document, or `.None` when there is none at this address.
+priv fn document(url: str, local: bool) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { CallError } {
+    let a = fetch(.Get, url, [("MCP-Protocol-Version", LATEST)], .None, local)?
+    if a.status >= 500 { fail CallError.Http { status: a.status, body: a.body.clone() } }
+    if a.status != 200 || members(a.body).is_none() { return .None }
+    .Some(a.body.clone())
+}
+
+/// What comes before `mark`, or everything.
+priv fn cut(s: str, mark: str) -> str { s[0..s.find(mark) ?? s.len()].clone() }
+
+/// The origin and the path, without a slash at its end.
+priv fn split_url(url: str) -> (str, str) fails { CallError } {
+    let u: std.url.Url = try { std.url.parse(url)? } catch { _ => fail denied("not an address: $url") }
+    let origin = u.origin()
+    let href = u.href()
+    let path = href[std.num.min(origin.len(), href.len())..href.len()].clone()
+    path = cut(cut(path, "#"), "?")
+    (origin, cut_slash(path))
+}
+
+priv fn find_place(o: OAuth, url: str, legacy: bool, challenge: str, local: bool) -> Place
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { CallError } {
+    let (origin, path) = split_url(url)?
+    let found: Option<str> = .None
+    if challenge_param(challenge, "resource_metadata") is .Some(at) { found = document(at, local)? } else {
+        if path != "" { found = document("$origin/.well-known/oauth-protected-resource$path", local)? }
+        if found.is_none() { found = document("$origin/.well-known/oauth-protected-resource", local)? }
+    }
+    let .Some(doc) = found else {
+        // Servers of 2025-03-26 are their own authorization server.
+        if !legacy { fail denied("the server does not say where to log in") }
+        let meta = document("$origin/.well-known/oauth-authorization-server", local)?
+        let resource: str = cut(url, "#")
+        return if meta is .Some(m) {
+            let issuer = json_text(m, "issuer") ?? ""
+            if issuer != origin && issuer != "$origin/" { fail denied("the metadata of $origin are for $issuer") }
+            place_from(m, issuer, resource, [])?
+        } else {
+            Place {
+                issuer: origin.clone(), resource, scopes: Vec.new(), authorize: "$origin/authorize", token: "$origin/token",
+                register: .Some("$origin/register"), meta: "{}", known: false,
+            }
+        }
+    }
+
+    let resource = json_text(doc, "resource") ?? ""
+    let (r_origin, r_path) = split_url(resource)?
+    if r_origin != origin || !(path == r_path || path.starts_with("$r_path/")) { fail denied("the server says it is $resource, not $url") }
+
+    let servers = list(doc, "authorization_servers")
+    if servers.len() == 0 { fail denied("the server names no authorization server") }
+    let issuer = servers[0].clone()
+    if o.config.issuer is .Some(ours) {
+        if !servers.contains(ours) { fail denied("the server now uses $issuer, but this client is registered with $ours") }
+        issuer = ours.clone()
+    } else {
+        for r in o.registrations { if servers.contains(r.issuer) { issuer = r.issuer.clone() } }
+    }
+
+    let (at, sub) = split_url(issuer)?
+    let places: Vec<str> = if sub == "" { ["$at/.well-known/oauth-authorization-server", "$at/.well-known/openid-configuration"] } else {
+        ["$at/.well-known/oauth-authorization-server$sub", "$at/.well-known/openid-configuration$sub", "$at$sub/.well-known/openid-configuration"]
+    }
+    for p in places {
+        if document(p, local)? is .Some(m) {
+            // Exactly: another server's document would send the code to the wrong place.
+            let theirs = json_text(m, "issuer") ?? ""
+            if theirs != issuer { fail denied("the metadata of $issuer are for $theirs") }
+            return place_from(m, issuer, resource, list(doc, "scopes_supported"))?
+        }
+    }
+    fail denied("no metadata at the authorization server $issuer")
+}
+
+priv fn place_from(meta: str, issuer: str, resource: str, scopes: Vec<str>) -> Place fails { CallError } {
+    let .Some(token) = json_text(meta, "token_endpoint") else { fail denied("the authorization server $issuer has no token endpoint") }
+    Place {
+        issuer: issuer.clone(), resource: resource.clone(), scopes: scopes.clone(), authorize: json_text(meta, "authorization_endpoint") ?? "", token,
+        register: json_text(meta, "registration_endpoint"), meta: meta.clone(), known: true,
+    }
+}
+
+// --- Being known there --------------------------------------------------------------------------
+
+/// Who the client is at this authorization server. Registers it if it has to.
+priv fn client_for(mut o: OAuth, place: Place, scopes: Vec<str>, local: bool) -> Registration
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { CallError } {
+    if o.config.client_id is .Some(id) {
+        return Registration { issuer: place.issuer.clone(), client_id: id.clone(), client_secret: o.config.client_secret.clone() }
+    }
+    if o.config.metadata_url is .Some(url) {
+        if json_field(place.meta, "client_id_metadata_document_supported") == .Some("true") {
+            return Registration { issuer: place.issuer.clone(), client_id: url.clone(), auth_method: if o.config.client_key.is_none() { .Some("none") } else { .None } }
+        }
+    }
+    for r in o.registrations { if r.issuer == place.issuer { return r.clone() } }
+    let .Some(to) = place.register else { fail denied("${place.issuer} takes only registered clients, and this one has no client ID") }
+    if !(o.config.grant is .User) { fail denied("this way of logging in needs a client ID") }
+
+    let methods = list(place.meta, "token_endpoint_auth_methods_supported")
+    let method = "none"
+    if methods.len() > 0 && !methods.contains("none") {
+        method = if methods.contains("client_secret_basic") { "client_secret_basic" } else { "client_secret_post" }
+    }
+    let q = o.config.redirect_uri.clone()
+    // Without it, OpenID Connect servers take the client for a web site and refuse local addresses.
+    let kind = if q.starts_with("https://") && !is_local(q) { "web" } else { "native" }
+    let scope: str = if scopes.len() > 0 { ",\"scope\":${std.json.encode(std.text.join(scopes, " "))}" } else { "" }
+    let body = "{\"client_name\":${std.json.encode(o.config.client_name)},\"redirect_uris\":[${std.json.encode(q)}],\"application_type\":\"$kind\",\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"$method\"$scope}"
+    let a = fetch(.Post, to, [("Content-Type", JSON_TYPE)], .Some(body), local)?
+    let id: Option<str> = json_text(a.body, "client_id")
+    if a.status >= 300 || id.is_none() { fail denied("the registration failed: ${problem(a)}") }
+    let r = Registration {
+        issuer: place.issuer.clone(), client_id: id ?? "", client_secret: json_text(a.body, "client_secret"),
+        auth_method: json_text(a.body, "token_endpoint_auth_method") ,
+    }
+    o.registrations.push(r.clone())
+    move r
+}
+
+/// What an OAuth error says, for people.
+priv fn problem(a: Answer) -> str {
+    if json_text(a.body, "error") is .Some(e) {
+        return if json_text(a.body, "error_description") is .Some(d) { "$e: $d" } else { move e }
+    }
+    "HTTP ${a.status}"
+}
+
+// --- Logging in ---------------------------------------------------------------------------------
+
+priv fn random_text() -> str needs { std.sys.Random } fails { CallError } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { _ => fail denied("no random numbers") }
+    b64(raw)
+}
+
+/// Sends the user to log in. Gives the code and the secret that proves who asked for it.
+priv fn ask_user<S>(o: OAuth, place: Place, who: Registration, scopes: Vec<str>, mut state: S, on: (mut S, move ClientEvent) -> Reply) -> (str, str)
+    needs { std.sys.Random } fails { CallError } {
+    if place.authorize == "" { fail denied("${place.issuer} has no way to log in") }
+    if place.known && !list(place.meta, "code_challenge_methods_supported").contains("S256") { fail denied("${place.issuer} does not support PKCE") }
+    let verifier = random_text()?
+    let ticket = random_text()?
+    let hash = std.crypto.sha256(verifier)
+    let to = place.authorize.clone()
+    add_query(mut to, "response_type", "code")
+    add_query(mut to, "client_id", who.client_id)
+    add_query(mut to, "redirect_uri", o.config.redirect_uri)
+    add_query(mut to, "code_challenge", b64(hash))
+    add_query(mut to, "code_challenge_method", "S256")
+    add_query(mut to, "state", ticket)
+    add_query(mut to, "resource", place.resource)
+    if scopes.len() > 0 { add_query(mut to, "scope", std.text.join(scopes, " ")) }
+    // Without consent a server need not give a refresh token.
+    if scopes.contains("offline_access") { add_query(mut to, "prompt", "consent") }
+    if o.config.dpop { add_query(mut to, "dpop_jkt", thumbprint(o.dpop_key)) }
+
+    let back: str = match on(mut state, .Authorize { url: to }) {
+        .Redirected(url) => url.clone()
+        .Stop => fail CallError.Stopped
+        _ => fail denied("nobody logged in")
+    }
+    let mark = back.find("?") ?? back.len()
+    let query = back[std.num.min(mark + 1, back.len())..back.len()].clone()
+    query = cut(query, "#")
+    if query_value(query, "state") != .Some(ticket) { fail denied("the answer to the login is not for this request") }
+    // Before anything else in the answer counts: it may come from another server.
+    let iss = query_value(query, "iss")
+    if iss is .Some(i) { if i != place.issuer { fail denied("the login was answered by $i instead of ${place.issuer}") } }
+    else if json_field(place.meta, "authorization_response_iss_parameter_supported") == .Some("true") { fail denied("the answer to the login does not say who it is from") }
+    if query_value(query, "error") is .Some(e) { fail denied("the login failed: $e ${query_value(query, "error_description") ?? ""}") }
+    let .Some(code) = query_value(query, "code") else { fail denied("the login gave no code") }
+    (code, verifier)
+}
+
+priv fn add_query(mut url: str, key: str, value: str) {
+    url.push(if url.contains("?") { "&" } else { "?" })
+    url.push(key)
+    url.push("=")
+    std.url.encode_component(mut url, value)
+}
+
+priv fn query_value(query: str, key: str) -> Option<str> { (try std.url.query_param(query, key)).ok() }
+
+priv fn encode_params(form: Vec<(str, str)>) -> str {
+    let out = ""
+    for (k, v) in form {
+        if out != "" { out.push("&") }
+        std.url.encode_form(mut out, k)
+        out.push("=")
+        std.url.encode_form(mut out, v)
+    }
+    move out
+}
+
+/// Trades what `form` holds for a token.
+priv fn ask_token(mut o: OAuth, place: Place, to: str, who: Registration, form: Vec<(str, str)>, scopes: Vec<str>, local: bool) -> Tokens
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup } fails { CallError } {
+    let headers: Vec<(str, str)> = [("Content-Type", "application/x-www-form-urlencoded")]
+    let full = form.clone()
+    let supported = list(place.meta, "token_endpoint_auth_methods_supported")
+    let method: str = who.auth_method ?? if o.config.client_key.is_some() { "private_key_jwt" } else if who.client_secret.is_none() { "none" }
+        else if supported.len() == 0 || supported.contains("client_secret_basic") { "client_secret_basic" } else { "client_secret_post" }
+    match method {
+        "private_key_jwt" => {
+            let .Some(pem) = o.config.client_key else { fail denied("this client has no key") }
+            full.push(("client_id", who.client_id.clone()))
+            full.push(("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"))
+            full.push(("client_assertion", client_assertion(pem, who.client_id, place.issuer)?))
+        }
+        "client_secret_basic" => headers.push(("Authorization", basic(who.client_id, who.client_secret ?? "")))
+        "client_secret_post" => {
+            full.push(("client_id", who.client_id.clone()))
+            full.push(("client_secret", (who.client_secret ?? "").clone()))
+        }
+        _ => full.push(("client_id", who.client_id.clone()))
+    }
+    let body = encode_params(full)
+    let nonce: Option<str> = .None
+    for round in 0..2 {
+        let all = headers.clone()
+        if o.config.dpop { all.push(("DPoP", dpop_proof(o.dpop_key, "POST", to, .None, nonce))) }
+        let a = fetch(.Post, to, all, .Some(body.clone()), local)?
+        if a.status >= 300 {
+            if round == 0 && o.config.dpop && a.nonce.is_some() && json_text(a.body, "error") == .Some("use_dpop_nonce") {
+                nonce = a.nonce.clone()
+                continue
+            }
+            fail denied("no token from ${place.issuer}: ${problem(a)}")
+        }
+        let .Some(token) = json_text(a.body, "access_token") else { fail denied("no token from ${place.issuer}") }
+        let bound = std.text.ascii_lower_str(json_text(a.body, "token_type") ?? "bearer") == "dpop"
+        if bound != o.config.dpop { fail denied(if bound { "${place.issuer} gave a DPoP token nobody asked for" } else { "${place.issuer} gave a token that is not bound to the key" }) }
+        // The new token may be for another server than the nonce so far.
+        return Tokens {
+            issuer: place.issuer.clone(), access_token: token, refresh_token: json_text(a.body, "refresh_token"),
+            scopes: if json_text(a.body, "scope") is .Some(s) { union(scopes, words(s)) } else { scopes.clone() }, bound,
+        }
+    }
+    fail denied("no token from ${place.issuer}")
+}
+
+priv fn union(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out = a.clone()
+    for s in b { if !out.contains(s) { out.push(s.clone()) } }
+    move out
+}
+
+priv fn basic(id: str, secret: str) -> str {
+    let text = ""
+    std.url.encode_form(mut text, id)
+    text.push(":")
+    std.url.encode_form(mut text, secret)
+    "Basic ${std.enc.base64_str(text, .Standard)}"
+}
+
+/// Asks the company's identity provider for an assertion that the authorization server takes.
+priv fn exchange(place: Place, token_url: str, client_id: str, secret: Option<str>, id_token: str, scopes: Vec<str>, local: bool) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { CallError } {
+    let form: Vec<(str, str)> = [
+        ("grant_type", TOKEN_EXCHANGE.clone()), ("requested_token_type", "urn:ietf:params:oauth:token-type:id-jag"),
+        ("audience", place.issuer.clone()), ("resource", place.resource.clone()),
+        ("subject_token", id_token.clone()), ("subject_token_type", "urn:ietf:params:oauth:token-type:id_token"), ("client_id", client_id.clone()),
+    ]
+    if secret is .Some(s) { form.push(("client_secret", s.clone())) }
+    if scopes.len() > 0 { form.push(("scope", std.text.join(scopes, " "))) }
+    let a = fetch(.Post, token_url, [("Content-Type", "application/x-www-form-urlencoded")], .Some(encode_params(form)), local)?
+    let token = json_text(a.body, "access_token")
+    if a.status >= 300 || token.is_none() { fail denied("the identity provider refused: ${problem(a)}") }
+    if json_text(a.body, "issued_token_type") is .Some(t) {
+        if t != "urn:ietf:params:oauth:token-type:id-jag" { fail denied("the identity provider gave a token of another type: $t") }
+    }
+    token ?? ""
+}
+
+// --- Signatures ---------------------------------------------------------------------------------
+
+/// Base64 for URLs, without padding, as JWT and PKCE have it.
+priv fn b64(raw: [u8]) -> str {
+    let s = std.enc.base64_str(raw, .Url)
+    cut(s, "=")
+}
+
+priv fn new_key() -> Vec<u8> needs { std.sys.Random } fails { CallError } {
+    for _ in 0..8 {
+        let raw: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { _ => fail denied("no random numbers") }
+        if tls.p256_scalar_valid(key32(raw)) { return move raw }
+    }
+    fail denied("no random numbers")
+}
+
+priv fn key32(raw: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..std.num.min(raw.len(), 32) { out[i] = raw[i] }
+    out
+}
+
+/// The two numbers of a signature, 32 bytes each, from the DER form.
+priv fn raw_signature(der: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let at: u64 = 2
+    for _ in 0..2 {
+        let n: u64 = der[at + 1].to_u64()
+        let from = at + 2
+        at = from + n
+        // DER cuts zeros at the start, or adds one.
+        while n > 32 {
+            from += 1
+            n -= 1
+        }
+        for _ in n..32 { out.push(0) }
+        for i in from..at { out.push(der[i]) }
+    }
+    move out
+}
+
+priv fn es256(key: [u8], head: str, claims: str) -> str {
+    let input = "${b64(head)}.${b64(claims)}"
+    let digest = std.crypto.sha256(input)
+    let sig = raw_signature(tls.ecdsa_p256_sign(key32(key), digest))
+    "$input.${b64(sig)}"
+}
+
+/// The public key as a JWK with the members in the order a thumbprint wants.
+priv fn jwk(key: [u8]) -> str {
+    let raw = std.bytes.Bytes.new()
+    tls.p256_public(key32(key), mut raw)
+    let p = raw.view_of()
+    "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"${b64(p[1..33])}\",\"y\":\"${b64(p[33..65])}\"}"
+}
+
+priv fn thumbprint(key: [u8]) -> str {
+    let hash = std.crypto.sha256(jwk(key))
+    b64(hash)
+}
+
+priv fn now_s() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// Shows that a request comes from the owner of the key (RFC 9449).
+priv fn dpop_proof(key: [u8], verb: str, url: str, token: Option<str>, nonce: Option<str>) -> str needs { std.sys.Clock, std.sys.Random } {
+    let to = cut(cut(url, "#"), "?")
+    let id: str = (try random_text()).ok() ?? ""
+    let more = ""
+    if token is .Some(t) {
+        let hash = std.crypto.sha256(t)
+        more.push(",\"ath\":\"${b64(hash)}\"")
+    }
+    if nonce is .Some(n) { more.push(",\"nonce\":${std.json.encode(n)}") }
+    es256(key, "{\"typ\":\"dpop+jwt\",\"alg\":\"ES256\",\"jwk\":${jwk(key)}}", "{\"jti\":\"$id\",\"htm\":\"$verb\",\"htu\":${std.json.encode(to)},\"iat\":${now_s()}$more}")
+}
+
+/// Shows who the client is with its key instead of a secret (RFC 7523).
+priv fn client_assertion(pem: str, client_id: str, issuer: str) -> str needs { std.sys.Clock, std.sys.Random } fails { CallError } {
+    let now = now_s()
+    let claims = "{\"iss\":${std.json.encode(client_id)},\"sub\":${std.json.encode(client_id)},\"aud\":${std.json.encode(issuer)},\"iat\":$now,\"exp\":${now + 300},\"jti\":\"${random_text()?}\"}"
+    let key: tls.ServerKey = try { tls.ServerKey.from_pem(pem)? } catch { _ => fail denied("cannot read the key of this client") }
+    if key.kind() is .P256 {
+        let secret: tls.Secret32 = try { tls.ServerKey.into_p256_secret(move key)? } catch { _ => fail denied("cannot read the key of this client") }
+        let raw = secret.expose()
+        tls.Secret32.wipe(move secret)
+        return es256(raw, "{\"alg\":\"ES256\",\"typ\":\"JWT\"}", claims)
+    }
+    let is_rsa = key.kind() is .Rsa
+    let input = "${b64("{\"alg\":\"PS256\",\"typ\":\"JWT\"}")}.${b64(claims)}"
+    let seed: Vec<u8> = (try std.sys.Random.bytes(32)).ok() ?? []
+    let sig: Option<Vec<u8>> = if is_rsa && seed.len() == 32 { (try tls.rsa_pss_sign_message(key, .Sha256, input, key32(seed))).ok() } else { .None }
+    key.wipe()
+    if sig is .Some(s) { return "$input.${b64(s)}" }
+    fail denied(if is_rsa { "cannot sign with the key of this client" } else { "the key of this client must be P-256 or RSA" })
+}
+
+// --- For apps on this computer ------------------------------------------------------------------
+
+priv struct Awaited {
+    path: str
+    query: Option<str>
+    port: u16
+    ticks: u64
+}
+
+/// Waits for the browser to come back from a login, and gives the address it came to: the answer to
+/// [[ClientEvent.Authorize]]. `redirect_uri` is the one in [[OAuthConfig]], on this computer; open
+/// the browser first.
+pub fn await_redirect(redirect_uri: str, timeout_ms: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { CallError } {
+    let (origin, path) = split_url(redirect_uri)?
+    let colon: u64 = origin.rfind(":") ?? 0
+    let port: u64 = std.num.parse_u64(origin[colon + 1..origin.len()]) ?? 0
+    if !is_local(redirect_uri) || port == 0 || port > 65_535 { fail denied("$redirect_uri is not a port on this computer") }
+    let config = HttpConfig { address: .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port.to_u16() } }
+    let state = Awaited { path: path.clone(), query: .None, port: port.to_u16(), ticks: timeout_ms / 100 }
+    let server = Server.new(Implementation { name: "login", version: "1" }, ServerCapabilities {})
+    let r: Result<(), std.sys.IoError> = try serve_http_with(config, mut server, mut state, { mut s, move r => {
+        if r.method != "GET" || cut_slash(r.path) != s.path { return .Answer(HttpAnswer { status: 404 }) }
+        if s.query.is_none() { s.query = .Some(r.query.clone()) }
+        .Answer(HttpAnswer { status: 200, content_type: "text/html; charset=utf-8", body: "<!doctype html><title>Done</title><p>You can close this page and go back to the app." })
+    } }, { mut s, move e, mut server => {
+        if e is .Listening(_) || e is .Timer(_) {
+            if s.query.is_some() || s.ticks == 0 { server.stopping = true } else {
+                s.ticks -= 1
+                server.timer(0, 100)
+            }
+        }
+    } })
+    if move r is .Err(e) { fail denied("cannot listen on port ${state.port}: $e") }
+    if state.query is .Some(q) { return "$origin$path?$q" }
+    fail CallError.TimedOut
+}
+
+priv fn cut_slash(path: str) -> str {
+    let n = path.len()
+    while n > 0 && path[n - 1..n] == "/" { n -= 1 }
+    path[0..n].clone()
+}

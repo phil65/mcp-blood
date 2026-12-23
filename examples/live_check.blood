@@ -1,0 +1,249 @@
+/// Uses the client against a real server and checks what comes back; `tools/live.py` runs it over
+/// every transport. For what the official conformance suite does not cover.
+namespace mcp.live
+
+struct State {
+    notes: Vec<str>
+    asked: u64
+    /// Gives up on questions.
+    stubborn: bool
+    /// What to do once a subscription runs, and whether that happened.
+    trigger: Option<str>
+    logins: u64
+    failed: u64
+}
+
+fn check(mut s: State, name: str, good: bool, seen: str) needs { std.sys.Stdio } {
+    if !good { s.failed += 1 }
+    std.sys.Stdio.eprintln(if good { "  ok   $name" } else { "  FAIL $name: $seen" })
+}
+
+fn value(json: str) -> std.json.Value { std.json.decode<std.json.Value>(json) ?? std.json.object().finish() }
+
+fn config(era: mcp.Era) -> mcp.ClientConfig {
+    let caps: mcp.ClientCapabilities = std.json.decode<mcp.ClientCapabilities>("{\"elicitation\":{\"form\":{}},\"sampling\":{},\"extensions\":{\"${mcp.TASKS_EXTENSION}\":{}}}") ?? mcp.ClientCapabilities {}
+    mcp.ClientConfig { info: mcp.Implementation { name: "live-check", version: "1" }, capabilities: caps, era, log_level: .Some(.Debug), timeout_ms: 5000 }
+}
+
+/// Makes a server change something, from another connection.
+fn poke(url: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Dns, std.tasks.Tasks } {
+    provide { http.TlsNone, http.DnsLookup } {
+        let c = mcp.Client.http(url, config(.Stateless))
+        let none = ()
+        let _ = try {
+            c.connect(mut none, { _, move _e => mcp.Reply.Nothing })?
+            let _ = c.call_tool("test_trigger_tool_change", value("{}"), mut none, { _, move _e => mcp.Reply.Nothing })?
+        }
+        mcp.Client.close(move c)
+    }
+}
+
+fn on(mut s: State, move e: mcp.ClientEvent) -> mcp.Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Dns, std.tasks.Tasks } {
+    match e {
+        .Call(call) => {
+            s.asked += 1
+            if s.stubborn { return .Stop }
+            match call {
+                .Elicit(.Form(form)) => mcp.accept(form, std.Map.new<str, std.json.Value>())
+                .CreateMessage(_) => .Result("{\"role\":\"assistant\",\"model\":\"none\",\"content\":{\"type\":\"text\",\"text\":\"hi\"}}")
+                _ => .Nothing
+            }
+        }
+        .Note(.SubscriptionsAcknowledged(_)) => {
+            s.notes.push("ack")
+            let .Some(url) = s.trigger else { return .Stop }
+            poke(url)
+            .Nothing
+        }
+        .Note(.ToolListChanged(_)) => {
+            s.notes.push("tools")
+            if s.trigger.is_some() { .Stop } else { .Nothing }
+        }
+        .Note(.Progress(_)) => {
+            s.notes.push("progress")
+            .Nothing
+        }
+        .Note(.LoggingMessage(_)) => {
+            s.notes.push("log")
+            .Nothing
+        }
+        .Note(_) => .Nothing
+        .Authorize { url } => {
+            s.logins += 1
+            // Plays the browser, which follows the redirect to this program.
+            let cmd = std.sys.argv_command(["curl", "-sL", "-o", "/dev/null", url.clone()])
+            let child: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
+            match move child {
+                .Err(_) => .Nothing
+                .Ok(k) => {
+                    let to: Option<str> = (try mcp.await_redirect("http://127.0.0.1:8977/callback", 5000)).ok()
+                    let _ = k.wait_within(2_000_000_000) ?? .None
+                    std.sys.IoChild.abort(move k)
+                    if to is .Some(t) { .Redirected(t.clone()) } else { .Nothing }
+                }
+            }
+        }
+    }
+}
+
+fn count(s: State, what: str) -> u64 {
+    let n: u64 = 0
+    for x in s.notes { if x == what { n += 1 } }
+    n
+}
+
+fn text(r: Result<mcp.ToolOutcome, mcp.CallError>) -> str {
+    match r {
+        .Ok(.Done(d)) => std.json.encode(d)
+        .Ok(.Started(t)) => "task ${t.task_id}"
+        .Err(e) => "$e"
+    }
+}
+
+fn run(mut c: mcp.Client, url: str, mut s: State)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks, http.Tls, http.HostLookup } fails { mcp.CallError } {
+    c.connect(mut s, on)?
+    std.sys.Stdio.eprintln("  version ${c.version}")
+    check(mut s, "server name", c.server.is_some(), "none")
+    if c.is_legacy() { let _ = c.call(mcp.request_set_level(mcp.SetLevelRequestParams { level: .Debug }), mut s, on)? }
+
+    let tools = c.list_all_tools(mut s, on)?
+    check(mut s, "tools", tools.len() > 20, "${tools.len()}")
+    let r: Result<mcp.ToolOutcome, mcp.CallError> = try c.call_tool("test_simple_text", value("{}"), mut s, on)
+    check(mut s, "call", text(r).contains("simple text"), text(r))
+    let bad: Result<mcp.ToolOutcome, mcp.CallError> = try c.call_tool("no such tool", value("{}"), mut s, on)
+    check(mut s, "error", bad is .Err(.Refused(_)), text(bad))
+
+    let e: Result<mcp.ToolOutcome, mcp.CallError> = try c.call_tool("test_elicitation_sep1034_defaults", value("{}"), mut s, on)
+    check(mut s, "elicitation with defaults", s.asked == 1 && text(e).contains("John Doe"), text(e))
+    let m: Result<mcp.ToolOutcome, mcp.CallError> = try c.call_tool("test_sampling", value("{\"prompt\":\"x\"}"), mut s, on)
+    check(mut s, "sampling", text(m).contains("LLM response: hi"), text(m))
+
+    let p: Result<mcp.ToolOutcome, mcp.CallError> = try c.call_tool("test_tool_with_progress", value("{}"), mut s, on)
+    check(mut s, "progress", p.is_ok() && count(s, "progress") == 3, "${count(s, "progress")} ${text(p)}")
+    let l: Result<mcp.ToolOutcome, mcp.CallError> = try c.call_tool("test_tool_with_logging", value("{}"), mut s, on)
+    check(mut s, "log messages", l.is_ok() && count(s, "log") == 3, "${count(s, "log")} ${text(l)}")
+
+    s.stubborn = true
+    let stop: Result<mcp.ToolOutcome, mcp.CallError> = try c.call_tool("test_elicitation", value("{\"message\":\"?\"}"), mut s, on)
+    s.stubborn = false
+    check(mut s, "stopped by the handler", stop is .Err(.Stopped), text(stop))
+    c.config.timeout_ms = 20
+    let slow: Result<mcp.ToolOutcome, mcp.CallError> = try c.call_tool("test_tool_with_progress", value("{}"), mut s, on)
+    c.config.timeout_ms = 5000
+    check(mut s, "timeout", slow is .Err(.TimedOut), text(slow))
+    let again: Result<mcp.ToolOutcome, mcp.CallError> = try c.call_tool("test_simple_text", value("{}"), mut s, on)
+    check(mut s, "works after that", text(again).contains("simple text"), text(again))
+
+    let stopper = std.tasks.CancelSource.new()
+    c.stop_on(stopper)
+    let halted: Result<mcp.ToolOutcome, mcp.CallError> = scope {
+        let t = fork {
+            let _ = try std.tasks.sleep(std.time.millis(30))
+            stopper.cancel()
+        }
+        let r: Result<mcp.ToolOutcome, mcp.CallError> = try c.call_tool("test_tool_with_progress", value("{}"), mut s, on)
+        t.join_ok()
+        r
+    }
+    std.tasks.CancelSource.close(move stopper)
+    let never = std.tasks.CancelSource.new()
+    c.stop_on(never)
+    std.tasks.CancelSource.close(move never)
+    check(mut s, "cancelled from another task", halted is .Err(.Stopped), text(halted))
+    if url != "" && !url.ends_with("/sse") {
+        let other = c.share()
+        let (mine, theirs) = scope {
+            let t = fork {
+                let own = mcp.Client.join(other)
+                let none = ()
+                let r: Result<mcp.ToolOutcome, mcp.CallError> = try own.call_tool("test_tool_with_progress", value("{}"), mut none, { _, move _e => mcp.Reply.Nothing })
+                mcp.Client.close(move own)
+                text(r)
+            }
+            let r: Result<mcp.ToolOutcome, mcp.CallError> = try c.call_tool("test_tool_with_progress", value("{}"), mut s, on)
+            (text(r), t.join_ok())
+        }
+        check(mut s, "two calls at the same time", !mine.contains("Err") && mine == theirs, "$mine / $theirs")
+    }
+
+    if !c.is_legacy() {
+        let started = c.call_tool("slow_compute", value("{\"seconds\":0.3}"), mut s, on)?
+        if started is .Started(t) {
+            let done = c.await_task(t.task_id, mut s, on)?
+            check(mut s, "task", done.status is .Completed, std.json.encode(done))
+        } else { check(mut s, "task", false, text(.Ok(started))) }
+        let before = s.asked
+        let asks = c.call_tool("multi_input", value("{}"), mut s, on)?
+        if asks is .Started(t) {
+            let done = c.await_task(t.task_id, mut s, on)?
+            check(mut s, "task with questions", done.status is .Completed && s.asked == before + 2, std.json.encode(done))
+        } else { check(mut s, "task with questions", false, text(.Ok(asks))) }
+    }
+
+    let resources = c.call(mcp.request_list_resources(mcp.PaginatedRequestParams {}), mut s, on)?
+    check(mut s, "resources", resources.resources.len() > 0, "none")
+    let one = c.call(mcp.request_read_resource(mcp.ReadResourceRequestParams { uri: resources.resources[0].uri.clone() }), mut s, on)?
+    check(mut s, "resource", one.contents.len() == 1, "${one.contents.len()}")
+    let prompts = c.call(mcp.request_list_prompts(mcp.PaginatedRequestParams {}), mut s, on)?
+    check(mut s, "prompts", prompts.prompts.len() > 0, "none")
+
+    let filter = mcp.SubscriptionFilter { tools_list_changed: .Some(true) }
+    if c.is_legacy() {
+        let had = count(s, "tools")
+        let _ = c.call_tool("test_trigger_tool_change", value("{}"), mut s, on)?
+        let _ = c.call_tool("test_tool_with_logging", value("{}"), mut s, on)?
+        check(mut s, "change noticed during calls", count(s, "tools") > had, "nothing")
+    } else {
+        if url != "" { s.trigger = .Some(url.clone()) }
+        let heard: Result<(), mcp.CallError> = try c.listen(filter, mut s, on)
+        check(mut s, "subscription", heard.is_ok() && count(s, "ack") == 1 && (url == "" || count(s, "tools") > 0), "${count(s, "ack")} acks, ${count(s, "tools")} changes")
+        s.trigger = .None
+    }
+    let last: Result<mcp.ToolOutcome, mcp.CallError> = try c.call_tool("test_simple_text", value("{}"), mut s, on)
+    check(mut s, "works at the end", text(last).contains("simple text"), text(last))
+}
+
+/// A server that wants a login, whose tokens last for two calls.
+fn log_in(mut c: mcp.Client, mut s: State)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks, http.Tls, http.HostLookup } fails { mcp.CallError } {
+    c.connect(mut s, on)?
+    check(mut s, "fell back to an older revision", c.version == "2025-06-18", c.version)
+    for _ in 0..6 { let _ = c.list_all_tools(mut s, on)? }
+    check(mut s, "one login, then refreshing", s.logins == 1, "${s.logins} logins")
+    let o: str = if c.oauth is .Some(x) { if x.tokens is .Some(t) { t.refresh_token ?? "" } else { "" } } else { "" }
+    check(mut s, "refresh token replaced", o != "" && o != "refresh-1", o)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let args = std.os.args()
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("usage: live-check auto|stateless|legacy|login stdio COMMAND | http URL")
+            return 2
+        }
+        let era: mcp.Era = match args[0] {
+            "stateless" => .Stateless
+            "legacy" => .Legacy
+            _ => .Auto
+        }
+        let s = State { notes: Vec.new(), asked: 0, stubborn: false, trigger: .None, logins: 0, failed: 0 }
+        let url: str = if args[1] == "http" { args[2].clone() } else { "" }
+        let made: Result<mcp.Client, std.sys.IoError> = try { if url == "" { mcp.Client.stdio(std.sys.command(args[2]), config(era))? } else { mcp.Client.http(url, config(era)) } }
+        match move made {
+            .Err(e) => {
+                std.sys.Stdio.eprintln("$e")
+                1
+            }
+            .Ok(c) => {
+                let r: Result<(), mcp.CallError> = if args[0] == "login" {
+                    c.oauth = .Some(mcp.OAuth.new(mcp.OAuthConfig { client_name: "live-check", redirect_uri: "http://127.0.0.1:8977/callback" }))
+                    try log_in(mut c, mut s)
+                } else { try run(mut c, url, mut s) }
+                mcp.Client.close(move c)
+                if r is .Err(e) { check(mut s, "no error", false, "$e") }
+                if s.failed == 0 { 0 } else { 1 }
+            }
+        }
+    }
+}

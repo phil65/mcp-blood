@@ -1,0 +1,126 @@
+/// The stdio server: one JSON-RPC message per line, for a client that started this program.
+namespace mcp
+
+/// The messages of one client that needs no session name, free of I/O.
+pub struct StdioCore {
+    priv input: Lines
+    priv session: Option<u64>
+    /// Batches of the 2025-03-26 revision: the requests still open, and the answers so far.
+    priv batches: Vec<(Vec<u64>, Vec<str>)>
+    /// Lines to write.
+    pub output: std.bytes.Bytes
+}
+
+pub fn StdioCore.new() -> StdioCore { StdioCore { input: Lines.new(), session: .None, batches: Vec.new(), output: std.bytes.Bytes.new() } }
+
+priv fn StdioCore.line(mut c: StdioCore, text: str) {
+    c.output.push_str(text)
+    c.output.push_byte('\n')
+}
+
+/// Takes bytes as they came, cut anywhere.
+pub fn StdioCore.received(mut c: StdioCore, bytes: [u8], mut s: Server) {
+    c.input.feed(bytes)
+    while c.input.next() is .Some(line) {
+        let parsed = parse(line)
+        if !parsed.batch { for (id, e) in parsed.errors { c.line(encode_error(id, e)) } }
+        let keys: Vec<u64> = Vec.new()
+        for m in parsed.messages {
+            match m {
+                .Request(q) => {
+                    let session: Option<u64> = if carries_version(m) { .None } else { c.session }
+                    let key = s.receive(q, session, .None)
+                    if q.method == "initialize" && s.session_of(key).is_some() { c.session = .Some(key) }
+                    keys.push(key)
+                }
+                .Notification(n) => { let _ = s.receive_note(n, c.session) }
+                .Response(a) => s.receive_response(a, c.session)
+            }
+        }
+        if parsed.batch {
+            let answers: Vec<str> = Vec.new()
+            for (id, e) in parsed.errors { answers.push(encode_error(id, e)) }
+            if keys.len() > 0 { c.batches.push((move keys, move answers)) }
+            else if answers.len() > 0 { c.line("[${std.text.join(answers, ",")}]") }
+        }
+    }
+}
+
+/// Turns what the server has to say into lines.
+pub fn StdioCore.route(mut c: StdioCore, mut s: Server) {
+    for o in s.take_outgoing() {
+        if o.retry_ms.is_some() { continue }
+        let held = false
+        if o.last && o.to is .Request(key) {
+            for i in 0..c.batches.len() {
+                if !c.batches[i].0.contains(key) { continue }
+                held = true
+                c.batches[i].1.push(o.text.clone())
+                let left: Vec<u64> = Vec.new()
+                for k in c.batches[i].0 { if k != key { left.push(k) } }
+                if left.len() == 0 {
+                    c.line("[${std.text.join(c.batches[i].1, ",")}]")
+                    let _ = try c.batches.remove(i)
+                } else { c.batches[i].0 = move left }
+                break
+            }
+        }
+        if !held { c.line(o.text) }
+    }
+}
+
+/// Serves on stdin and stdout until the client closes stdin or the handler sets `stopping`. All
+/// of it happens on the calling thread; a second one only waits for input.
+pub fn serve_stdio<S>(mut server: Server, mut state: S, on: (mut S, move ServerEvent, mut Server) -> ())
+    needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let input: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(64)
+    defer std.sync.Channel.release(move input)
+    scope {
+        let reader = fork { read_stdin(input) }
+        defer std.tasks.Task.join(move reader)
+        let c = StdioCore.new()
+        let open = true
+        while open {
+            server.wall_ms = std.sys.Clock.wall().ns / 1_000_000
+            let wait = server.tick(std.sys.Clock.now() / 1_000_000)
+            while server.next_event() is .Some(e) {
+                on(mut state, e.clone(), mut server)
+                c.route(mut server)
+                c.flush()?
+            }
+            c.route(mut server)
+            if server.stopping {
+                server.end_subscriptions()
+                c.route(mut server)
+            }
+            c.flush()?
+            if server.stopping { break }
+            // The handler may have asked for an earlier time.
+            wait = server.tick(std.sys.Clock.now() / 1_000_000)
+            match input.recv_timeout(if wait is .Some(ms) { ms * 1_000_000 } else { std.u64.MAX }) {
+                .Ok(bytes) => c.received(bytes, mut server)
+                .Err(.Timeout) => {}
+                .Err(_) => open = false
+            }
+        }
+        std.sync.Channel.close(input)
+    }
+}
+
+priv fn StdioCore.flush(mut c: StdioCore) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if c.output.len() == 0 { return }
+    std.sys.Stdio.write_out(c.output)?
+    c.output.clear()
+}
+
+priv fn read_stdin(out: std.sync.Channel<Vec<u8>>) needs { std.sys.Stdio } {
+    defer std.sync.Channel.close(out)
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let n: u64 = std.sys.Stdio.read_in(mut chunk) ?? 0
+        if n == 0 { return }
+        if out.send(chunk.view_of().to_vec()).is_err() { return }
+        continue
+    }
+}

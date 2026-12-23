@@ -1,0 +1,160 @@
+"""Runs `examples/live_check.blood` over every transport, and against a small server that wants a login.
+
+    python3 -I tools/live.py [--built]
+
+Builds the programs first, unless `--built` says they are there.
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import base64
+import hashlib
+import json
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+ROOT = Path(__file__).resolve().parent.parent
+BUILD = ROOT / "build"
+
+
+class Login(BaseHTTPRequestHandler):
+    """An MCP server of 2025-06-18 and its authorization server in one. A token is good for two calls."""
+
+    state: dict = {"uses": 0, "issued": 0, "challenge": "", "codes": 0}
+
+    def log_message(self, *_args: object) -> None:
+        pass
+
+    def reply(self, status: int, body: object = None, **headers: str) -> None:
+        raw = b"" if body is None else json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Content-Type", "application/json")
+        for name, value in headers.items():
+            self.send_header(name.replace("_", "-"), value)
+        self.end_headers()
+        self.wfile.write(raw)
+
+    @property
+    def base(self) -> str:
+        return f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def do_GET(self) -> None:
+        url = urlsplit(self.path)
+        if url.path == "/.well-known/oauth-protected-resource/mcp":
+            self.reply(200, {"resource": f"{self.base}/mcp", "authorization_servers": [f"{self.base}/tenant"]})
+        elif url.path == "/tenant/.well-known/openid-configuration":
+            self.reply(200, {"issuer": f"{self.base}/tenant", "authorization_endpoint": f"{self.base}/authorize?x=1", "token_endpoint": f"{self.base}/token",
+                             "registration_endpoint": f"{self.base}/register", "code_challenge_methods_supported": ["S256"]})
+        elif url.path == "/authorize":
+            q = {k: v[0] for k, v in parse_qs(url.query).items()}
+            assert q["x"] == "1"
+            self.state["challenge"] = q["code_challenge"]
+            self.reply(302, None, Location=f"{q['redirect_uri']}?{urlencode({'code': 'c o+d/e', 'state': q['state'], 'iss': f'{self.base}/tenant'})}")
+        else:
+            self.reply(404)
+
+    def do_POST(self) -> None:
+        body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        s = self.state
+        if self.path == "/register":
+            self.reply(201, {"client_id": "me", **json.loads(body)})
+        elif self.path == "/token":
+            q = {k: v[0] for k, v in parse_qs(body).items()}
+            verifier = base64.urlsafe_b64encode(hashlib.sha256(q.get("code_verifier", "").encode()).digest()).decode().rstrip("=")
+            good = (q["grant_type"] == "authorization_code" and q["code"] == "c o+d/e" and verifier == s["challenge"]) or (
+                q["grant_type"] == "refresh_token" and q["refresh_token"] == f"refresh-{s['issued']}")
+            if not good or q["resource"] != f"{self.base}/mcp" or q["client_id"] != "me":
+                self.reply(400, {"error": "invalid_grant"})
+                return
+            s["issued"] += 1
+            s["uses"] = 0
+            self.reply(200, {"access_token": f"token-{s['issued']}", "token_type": "Bearer", "refresh_token": f"refresh-{s['issued']}"})
+        elif self.headers.get("Authorization") != f"Bearer token-{s['issued']}" or s["uses"] >= 2:
+            self.reply(401, None, WWW_Authenticate='Basic realm="a, b", Bearer realm="mcp"')
+        else:
+            m = json.loads(body)
+            s["uses"] += 1
+            if "id" not in m:
+                self.reply(202)
+            elif m["method"] == "initialize":
+                self.reply(200, {"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "login", "version": "1"}}})
+            elif m["method"] == "tools/list":
+                self.reply(200, {"jsonrpc": "2.0", "id": m["id"], "result": {"tools": []}})
+            else:
+                self.reply(400, {"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "what?"}})
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def build(main: str, name: str) -> None:
+    subprocess.run(["blood", "build", "--dev", main, "-o", BUILD / name], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+
+
+def live(era: str, kind: str, path: str) -> tuple[str, int, str]:
+    """One run, with a server of its own."""
+    server = None
+    target = str(BUILD / "everything-server")
+    if kind == "http":
+        port = free_port()
+        server = subprocess.Popen([target, str(port)], stderr=subprocess.DEVNULL)
+        target = f"http://localhost:{port}{path}"
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", port), 1).close()
+                break
+            except OSError:
+                time.sleep(0.05)
+    try:
+        done = subprocess.run([BUILD / "live-check", era, kind, target], capture_output=True, text=True, timeout=60, check=False)
+        return f"{era} {kind} {path}", done.returncode, done.stdout + done.stderr
+    except subprocess.TimeoutExpired as e:
+        return f"{era} {kind} {path}", 1, f"{(e.stdout or b'').decode()}  FAIL took too long\n"
+    finally:
+        if server:
+            server.terminate()
+            server.wait()
+
+
+def login() -> tuple[str, int, str]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Login)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    done = subprocess.run([BUILD / "live-check", "login", "http", f"http://127.0.0.1:{server.server_address[1]}/mcp"],
+                          capture_output=True, text=True, timeout=60, check=False)
+    server.shutdown()
+    return "login", done.returncode, done.stdout + done.stderr
+
+
+def main() -> int:
+    BUILD.mkdir(exist_ok=True)
+    if "--built" not in sys.argv:
+        # One after the other: Blood stops a build when a newer one starts.
+        build("mcp.everything.main", "everything-server")
+        build("mcp.live.main", "live-check")
+    runs = [(era, kind, "/mcp" if kind == "http" else "") for era in ("auto", "stateless", "legacy") for kind in ("stdio", "http")]
+    # The transport of 2024-11-05 is found after the newer ones fail.
+    runs.append(("legacy", "http", "/sse"))
+    with ThreadPoolExecutor(8) as pool:
+        jobs = [pool.submit(live, *r) for r in runs] + [pool.submit(login)]
+        results = [j.result() for j in jobs]
+    for name, code, text in results:
+        print(f"{name}: {'ok' if code == 0 else 'FAILED'}")
+        for line in text.splitlines():
+            if code != 0 or "version" in line:
+                print(line)
+    return int(any(code for _, code, _ in results))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

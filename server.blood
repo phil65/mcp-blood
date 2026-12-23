@@ -1,0 +1,698 @@
+/// The server's protocol rules, without any I/O. [[serve_stdio]] and [[serve_http]] drive it.
+///
+/// Clients of both eras look the same to the handler. What the server answers by itself:
+/// `initialize`, `ping`, `server/discover`, `logging/setLevel`, subscriptions, unknown methods and
+/// malformed parameters.
+namespace mcp
+
+/// A request the handler has not answered yet.
+@derive(std.Eq)
+pub struct Req {
+    /// Names this request in the methods of [[Server]].
+    pub key: u64
+    pub id: jsonrpc.Id
+    pub method: str
+    /// The revision of the protocol the client speaks.
+    pub version: str
+    pub client: ClientCapabilities
+    pub client_info: Option<Implementation> = .None
+    pub meta: Option<std.json.Value> = .None
+    /// The session, for clients that have one (up to 2025-11-25).
+    pub session: Option<u64> = .None
+    /// Who sent it, as the HTTP server's `authorize` said.
+    pub principal: Option<str> = .None
+}
+
+@derive(std.Eq)
+pub enum ServerEvent {
+    /// A request; answer it with [[Server.reply]], [[Server.ask]] or [[Server.reject]], now or later.
+    Call { req: Req, call: ServerCall }
+    /// A notification, other than those the server handles itself.
+    Note { session: Option<u64>, note: ServerNote }
+    /// The client gave up on this request; an answer would be dropped.
+    Cancelled(Req)
+    /// The time set with [[Server.wake_after]] has passed.
+    Wake(Req)
+    /// The time set with [[Server.timer]] has passed; the number is the one given there.
+    Timer(u64)
+    /// [[serve_http]] now accepts connections on this port.
+    Listening(u16)
+    /// The client's answer to [[Server.request]].
+    Reply { req: Req, id: jsonrpc.Id, outcome: jsonrpc.Outcome }
+}
+
+/// Where a message goes.
+@derive(std.Eq)
+pub enum Target {
+    /// The response stream of a request.
+    Request(u64)
+    /// A session's own stream, for messages that belong to no request.
+    Session(u64)
+}
+
+/// A message for a transport to send.
+@derive(std.Eq)
+pub struct Outgoing {
+    pub to: Target
+    pub text: str
+    /// It answers the request, so nothing follows.
+    pub last: bool = false
+    /// The HTTP status, if this is the first thing the response holds.
+    pub status: u16 = 200
+    /// Ends the HTTP connection, not the request: the client should come back for the rest in so
+    /// many milliseconds. `text` is empty.
+    pub retry_ms: Option<u64> = .None
+}
+
+priv struct Active {
+    req: Req
+    params: str
+    /// Requests to the client that this one waits for, with their key in `inputRequests`.
+    asked: Vec<(jsonrpc.Id, str)>
+    answers: std.Map<str, std.json.Value>
+    state: Option<str>
+    /// IDs of [[Server.request]] calls.
+    sent: Vec<jsonrpc.Id>
+    listen: Option<SubscriptionFilter>
+    wake: Option<u64>
+}
+
+priv struct Session {
+    id: u64
+    /// What HTTP clients name it by.
+    token: str
+    version: str
+    client: ClientCapabilities
+    client_info: Implementation
+    level: LoggingLevel
+    resources: Vec<str>
+    principal: Option<str>
+}
+
+pub struct Server {
+    pub info: Implementation
+    pub capabilities: ServerCapabilities
+    pub instructions: Option<str>
+    /// How long clients may cache what `server/discover` says, in milliseconds.
+    pub discover_ttl_ms: i64
+    /// Whether to serve clients that open with `initialize`, as those up to 2025-11-25 do.
+    pub legacy: bool
+    /// Ends [[serve_http]] or [[serve_stdio]] once all answers are out.
+    pub stopping: bool
+    priv param_headers: std.Map<str, Vec<ParamHeader>>
+    priv active: Vec<Active>
+    priv sessions: Vec<Session>
+    priv events: Vec<ServerEvent>
+    priv out: Vec<Outgoing>
+    priv next_key: u64
+    priv next_id: i64
+    priv now_ms: u64
+    /// When each timer is due, and its number.
+    priv timers: Vec<(u64, u64)>
+    /// The date and time, in milliseconds since 1970. The transports keep it current.
+    pub wall_ms: i64
+}
+
+pub fn Server.new(info: Implementation, capabilities: ServerCapabilities) -> Server {
+    Server {
+        info: info.clone(), capabilities: capabilities.clone(), instructions: .None, discover_ttl_ms: 0, legacy: true, stopping: false,
+        param_headers: std.Map.new<str, Vec<ParamHeader>>(), active: Vec.new(),
+        sessions: Vec.new(), events: Vec.new(), out: Vec.new(), next_key: 1, next_id: 1, now_ms: 0, timers: Vec.new(), wall_ms: 0,
+    }
+}
+
+// --- What a handler calls -----------------------------------------------------------------------
+
+/// Answers a request.
+pub fn Server.reply<T: std.Json>(mut s: Server, key: u64, result: T) { s.finish(key, std.json.encode(result)) }
+
+/// Answers a request with an error.
+pub fn Server.reject(mut s: Server, key: u64, e: jsonrpc.RpcError) {
+    let .Some(i) = s.position(key) else { return }
+    let status: u16 = if s.active[i].req.session.is_none() { status_of(e.code) } else { 200 }
+    s.fail_with(key, e, status)
+}
+
+/// Answers a tool call with an error the model can read, rather than a protocol error.
+pub fn Server.tool_error(mut s: Server, key: u64, message: str) { s.reply(key, CallToolResult { content: [text(message)], is_error: .Some(true) }) }
+
+/// Asks the client for input. The request then arrives again, as another
+/// [[ServerEvent.Call]] with `input_responses` and the same `state`, which passes through the
+/// client: sign it if it decides anything. A client that lacks a needed capability gets an error.
+///
+/// Clients up to 2025-11-25 get ordinary requests instead; the handler sees no difference.
+pub fn Server.ask(mut s: Server, key: u64, inputs: std.Map<str, InputRequest>, state: Option<str> = .None) {
+    let .Some(i) = s.position(key) else { return }
+    let missing = std.json.object()
+    let any = false
+    for name in inputs.keys_view() {
+        let .Some(input) = inputs.get_view(name) else { continue }
+        if !can_answer(s.active[i].req.client, input) {
+            any = true
+            missing.push(capability_of(input), std.json.object().finish())
+        }
+    }
+    if any {
+        let data = std.json.object()
+        data.push("requiredCapabilities", missing.finish())
+        s.reject(key, jsonrpc.RpcError.with_data(MISSING_CAPABILITY, "the client lacks a required capability", data.finish()))
+        return
+    }
+    if s.active[i].req.session.is_none() {
+        s.reply(key, InputRequiredResult { result_type: "input_required", input_requests: .Some(inputs.clone()), request_state: state.clone() })
+        return
+    }
+    s.active[i].state = state.clone()
+    s.active[i].answers = std.Map.new<str, std.json.Value>()
+    if inputs.len() == 0 {
+        s.again(i)
+        return
+    }
+    for name in inputs.keys_view() {
+        let .Some(input) = inputs.get_view(name) else { continue }
+        let id = s.fresh_id()
+        s.active[i].asked.push((id.clone(), name.clone()))
+        let params: str = json_field(std.json.encode(input), "params") ?? "{}"
+        s.out.push(Outgoing { to: .Request(key), text: encode_request(id, InputRequest.method(input), params) })
+    }
+}
+
+/// Sends the client a request of its own, such as `tasks/get`, on the stream of `key`. Only
+/// clients with a session (up to 2025-11-25) take these; others give `.None`.
+pub fn Server.request<T: std.Json>(mut s: Server, key: u64, method: str, params: T) -> Option<jsonrpc.Id> {
+    let .Some(i) = s.position(key) else { return .None }
+    if s.active[i].req.session.is_none() { return .None }
+    let id = s.fresh_id()
+    s.active[i].sent.push(id.clone())
+    s.out.push(Outgoing { to: .Request(key), text: encode_request(id, method, std.json.encode(params)) })
+    .Some(id)
+}
+
+/// Sends a notification that belongs to a request.
+pub fn Server.notify<T: std.Json>(mut s: Server, key: u64, method: str, params: T) {
+    if s.position(key).is_some() { s.out.push(Outgoing { to: .Request(key), text: encode_note(method, std.json.encode(params)) }) }
+}
+
+/// Reports progress, if the client asked for it.
+pub fn Server.progress(mut s: Server, key: u64, progress: f64, total: Option<f64> = .None, message: Option<str> = .None) {
+    let .Some(i) = s.position(key) else { return }
+    let .Some(meta) = json_field(s.active[i].params, "_meta") else { return }
+    let .Some(raw) = json_field(meta, "progressToken") else { return }
+    let token: Option<jsonrpc.Id> = (try { std.json.decode<jsonrpc.Id>(raw)? }).ok()
+    if token is .Some(progress_token) {
+        s.notify(key, "notifications/progress", ProgressNotificationParams { progress_token: progress_token.clone(), progress, total, message: message.clone() })
+    }
+}
+
+/// Sends a log message, if the client wants this level.
+pub fn Server.log<T: std.Json>(mut s: Server, key: u64, level: LoggingLevel, data: T, logger: Option<str> = .None) {
+    let .Some(i) = s.position(key) else { return }
+    let least: Option<LoggingLevel> = if s.active[i].req.session is .Some(id) {
+        if s.session_position(id) is .Some(k) { .Some(s.sessions[k].level) } else { .None }
+    } else if json_field(s.active[i].params, "_meta") is .Some(meta) {
+        if json_field(meta, META_LOG_LEVEL) is .Some(raw) { (try { std.json.decode<LoggingLevel>(raw)? }).ok() } else { .None }
+    } else { .None }
+    let .Some(min) = least else { return }
+    if severity(level) < severity(min) { return }
+    let value: std.json.Value = std.json.decode<std.json.Value>(std.json.encode(data)) ?? std.json.object().finish()
+    s.notify(key, "notifications/message", LoggingMessageNotificationParams { level, data: move value, logger: logger.clone() })
+}
+
+/// Asks for a [[ServerEvent.Wake]] about this request in `ms` milliseconds.
+pub fn Server.wake_after(mut s: Server, key: u64, ms: u64) {
+    if s.position(key) is .Some(i) { s.active[i].wake = .Some(s.now_ms + ms) }
+}
+
+/// Asks for a [[ServerEvent.Timer]] in `ms` milliseconds, for work that belongs to no request.
+pub fn Server.timer(mut s: Server, tag: u64, ms: u64) { s.timers.push((s.now_ms + ms, tag)) }
+
+/// Closes the HTTP connection of a request that will take long. The client asks for the rest in
+/// `retry_ms` milliseconds. Does nothing on stdio, or for clients that cannot resume (all but
+/// those from 2025-03-26 to 2025-11-25).
+pub fn Server.hang_up(mut s: Server, key: u64, retry_ms: u64) {
+    let .Some(i) = s.position(key) else { return }
+    if s.active[i].req.session.is_some() { s.out.push(Outgoing { to: .Request(key), text: "", retry_ms: .Some(retry_ms) }) }
+}
+
+/// Declares the tools, so that [[serve_http]] can check the `Mcp-Param-*` headers their schemas
+/// ask for with `x-mcp-header`. Call it again when the tools change.
+pub fn Server.declare_tools(mut s: Server, tools: [Tool]) fails { BadHeader } {
+    let all = std.Map.new<str, Vec<ParamHeader>>()
+    for t in tools {
+        let headers = param_headers(t)?
+        if headers.len() > 0 { all.insert(t.name.clone(), move headers) }
+    }
+    s.param_headers = move all
+}
+
+/// Whether this request still waits for an answer.
+pub fn Server.is_open(s: Server, key: u64) -> bool { s.position(key).is_some() }
+
+/// Tells every client that wants to know that the list of tools has changed.
+pub fn Server.tools_changed(mut s: Server) { s.broadcast("notifications/tools/list_changed", "{}", .Tools) }
+
+pub fn Server.prompts_changed(mut s: Server) { s.broadcast("notifications/prompts/list_changed", "{}", .Prompts) }
+
+pub fn Server.resources_changed(mut s: Server) { s.broadcast("notifications/resources/list_changed", "{}", .Resources) }
+
+/// Tells the clients that subscribed to this resource that it has changed.
+pub fn Server.resource_updated(mut s: Server, uri: str) {
+    s.broadcast("notifications/resources/updated", std.json.encode(ResourceUpdatedNotificationParams { uri: uri.clone() }), .Resource(uri.clone()))
+}
+
+/// Tells the clients that listen to this task about its state (extension
+/// `io.modelcontextprotocol/tasks`).
+pub fn Server.task_changed(mut s: Server, task: DetailedTask) {
+    s.broadcast("notifications/tasks", std.json.encode(task), .Task(task.task_id.clone()))
+}
+
+/// Text content, the most common kind.
+pub fn text(s: str) -> ContentBlock { .Text(TextContent { text: s.clone() }) }
+
+/// A tool that takes what this JSON Schema describes.
+pub fn new_tool(name: str, description: str, input_schema: str) -> Tool fails { std.json.Bad } {
+    Tool { name: name.clone(), description: .Some(description.clone()), input_schema: std.json.decode<std.json.Value>(input_schema)? }
+}
+
+/// Why the arguments of a tool call do not fit, for [[Server.tool_error]]: the model can learn from it.
+@derive(std.Eq, std.Show)
+pub struct BadArguments { pub why: str }
+
+/// The arguments of a tool call as a type of yours.
+pub fn CallToolRequestParams.read<T: std.Json>(p: CallToolRequestParams) -> T fails { BadArguments } {
+    let raw: str = if p.arguments is .Some(a) { std.json.encode(a) } else { "{}" }
+    try { std.json.decode<T>(raw)? } catch { e => fail BadArguments { why: "invalid arguments: $e" } }
+}
+
+/// A tool result that is only text.
+pub fn text_result(s: str) -> CallToolResult { CallToolResult { content: [text(s)] } }
+
+/// The error for a resource that does not exist.
+pub fn resource_not_found(req: Req, uri: str) -> jsonrpc.RpcError {
+    let data = std.json.object()
+    data.push("uri", .Str(uri.clone()))
+    let code: i32 = if req.session.is_some() { -32002 } else { -32602 }
+    jsonrpc.RpcError.with_data(code, "resource not found: $uri", data.finish())
+}
+
+/// The error for a client without the capabilities a request needs, such as `{"sampling": {}}`.
+pub fn missing_capability(required: ClientCapabilities) -> jsonrpc.RpcError {
+    let data = std.json.object()
+    data.push("requiredCapabilities", std.json.decode<std.json.Value>(std.json.encode(required)) ?? std.json.object().finish())
+    jsonrpc.RpcError.with_data(MISSING_CAPABILITY, "the client lacks a required capability", data.finish())
+}
+
+// --- What a transport calls ---------------------------------------------------------------------
+
+/// The next thing for the handler.
+pub fn Server.next_event(mut s: Server) -> Option<ServerEvent> { (try s.events.remove(0)).ok() }
+
+/// Takes the messages to send, oldest first.
+pub fn Server.take_outgoing(mut s: Server) -> Vec<Outgoing> { std.mem.take(mut s.out) }
+
+/// Sets the time and queues what is due. Gives the milliseconds until the next wake-up.
+pub fn Server.tick(mut s: Server, now_ms: u64) -> Option<u64> {
+    s.now_ms = now_ms
+    let wait: Option<u64> = .None
+    for i in 0..s.active.len() {
+        if s.active[i].wake is .Some(at) {
+            if at <= now_ms {
+                s.active[i].wake = .None
+                s.events.push(.Wake(s.active[i].req.clone()))
+            } else { wait = .Some(std.num.min(wait ?? std.u64.MAX, at - now_ms)) }
+        }
+    }
+    let later: Vec<(u64, u64)> = Vec.new()
+    for (at, tag) in s.timers {
+        if at <= now_ms { s.events.push(.Timer(tag)) } else {
+            wait = .Some(std.num.min(wait ?? std.u64.MAX, at - now_ms))
+            later.push((at, tag))
+        }
+    }
+    s.timers = move later
+    if s.events.len() > 0 { .Some(0) } else { wait }
+}
+
+/// Takes one request from the client and gives its key. The answer, now or later, is in the
+/// outgoing messages. `session` is the one the transport has for this client, if any.
+pub fn Server.receive(mut s: Server, r: jsonrpc.Request, session: Option<u64>, principal: Option<str>) -> u64 {
+    let key = s.next_key
+    s.next_key += 1
+    let params: str = r.params ?? "{}"
+    let blank = Req { key, id: r.id.clone(), method: r.method.clone(), version: LATEST.clone(), client: ClientCapabilities {}, session, principal: principal.clone() }
+    s.active.push(Active {
+        req: move blank, params: params.clone(), asked: Vec.new(), answers: std.Map.new<str, std.json.Value>(), state: .None, sent: Vec.new(),
+        listen: .None, wake: .None,
+    })
+    let i = s.active.len() - 1
+    let meta: Option<str> = json_field(params, "_meta")
+    let version: Option<str> = if meta is .Some(m) { json_text(m, META_VERSION) } else { .None }
+    let r2: Result<(), jsonrpc.RpcError> = if version is .Some(v) { try s.admit_stateless(i, r, meta ?? "{}", v) } else { try s.admit_legacy(i, r, meta) }
+    if move r2 is .Err(e) {
+        let legacy = s.active[i].req.session.is_some()
+        s.fail_with(key, e, if legacy { 200 } else if e.code == -32602 || e.code == -32600 { 400 } else { status_of(e.code) })
+    }
+    key
+}
+
+/// Takes a notification. Gives `false` if it is malformed.
+pub fn Server.receive_note(mut s: Server, n: jsonrpc.Notification, session: Option<u64>) -> bool {
+    let note: Result<ServerNote, jsonrpc.RpcError> = try ServerNote.decode(n.method, n.params)
+    match move note {
+        .Ok(x) => {
+            if x is .Cancelled(c) {
+                if c.request_id is .Some(id) {
+                    for i in 0..s.active.len() {
+                        if s.active[i].req.id == id && s.active[i].req.session == session && s.active[i].req.method != "initialize" {
+                            s.cancel(s.active[i].req.key)
+                            break
+                        }
+                    }
+                }
+            } else if x is .Initialized(_) {} else { s.events.push(.Note { session, note: move x }) }
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+/// Takes the client's answer to a request this server sent.
+pub fn Server.receive_response(mut s: Server, r: jsonrpc.Response, session: Option<u64>) {
+    for i in 0..s.active.len() {
+        if s.active[i].req.session != session { continue }
+        for k in 0..s.active[i].sent.len() {
+            if s.active[i].sent[k] == r.id {
+                let _ = try s.active[i].sent.remove(k)
+                s.events.push(.Reply { req: s.active[i].req.clone(), id: r.id.clone(), outcome: r.outcome.clone() })
+                return
+            }
+        }
+        for k in 0..s.active[i].asked.len() {
+            if s.active[i].asked[k].0 != r.id { continue }
+            let name: str = s.active[i].asked[k].1.clone()
+            let _ = try s.active[i].asked.remove(k)
+            match r.outcome {
+                .Error(e) => {
+                    let key = s.active[i].req.key
+                    let why = "the client did not answer `$name`: ${e.message}"
+                    if s.active[i].req.method == "tools/call" { s.tool_error(key, why) } else { s.reject(key, jsonrpc.RpcError.new(-32603, why)) }
+                }
+                .Result { raw } => {
+                    s.active[i].answers.insert(move name, std.json.decode<std.json.Value>(raw) ?? std.json.object().finish())
+                    if s.active[i].asked.len() == 0 { s.again(i) }
+                }
+            }
+            return
+        }
+    }
+}
+
+/// The client has closed the stream of this request, or cancelled it.
+pub fn Server.cancel(mut s: Server, key: u64) {
+    let .Some(i) = s.position(key) else { return }
+    let listening = s.active[i].listen.is_some()
+    let gone: Option<Active> = (try s.active.remove(i)).ok()
+    if move gone is .Some(a) {
+        if !listening { s.events.push(.Cancelled(a.req.clone())) }
+    }
+}
+
+/// Ends every subscription, which a server should do before it stops.
+pub fn Server.end_subscriptions(mut s: Server) {
+    let keys: Vec<u64> = Vec.new()
+    for a in s.active { if a.listen.is_some() { keys.push(a.req.key) } }
+    for key in keys {
+        let .Some(i) = s.position(key) else { continue }
+        let result = with_meta("{}", META_SUBSCRIPTION, std.json.encode(s.active[i].req.id))
+        s.finish(key, result)
+    }
+}
+
+/// Finds a session by the name HTTP clients use.
+pub fn Server.session_named(s: Server, token: str) -> Option<u64> {
+    for x in s.sessions { if x.token == token { return .Some(x.id) } }
+    .None
+}
+
+/// Names a session for HTTP clients. `token` has to be unguessable.
+pub fn Server.name_session(mut s: Server, id: u64, token: str) { if s.session_position(id) is .Some(k) { s.sessions[k].token = token.clone() } }
+
+pub fn Server.session_version(s: Server, id: u64) -> Option<str> { if s.session_position(id) is .Some(k) { .Some(s.sessions[k].version.clone()) } else { .None } }
+
+pub fn Server.session_principal(s: Server, id: u64) -> Option<str> { if s.session_position(id) is .Some(k) { s.sessions[k].principal.clone() } else { .None } }
+
+/// Whether `initialize` has opened a session for this request.
+pub fn Server.session_of(s: Server, key: u64) -> Option<u64> {
+    for x in s.sessions { if x.id == key { return .Some(x.id) } }
+    .None
+}
+
+/// Forgets a session and cancels its requests.
+pub fn Server.end_session(mut s: Server, id: u64) {
+    let keys: Vec<u64> = Vec.new()
+    for a in s.active { if a.req.session == .Some(id) { keys.push(a.req.key) } }
+    for key in keys { s.cancel(key) }
+    if s.session_position(id) is .Some(k) { let _ = try s.sessions.remove(k) }
+}
+
+// --- Rules --------------------------------------------------------------------------------------
+
+priv fn Server.position(s: Server, key: u64) -> Option<u64> {
+    for i in 0..s.active.len() { if s.active[i].req.key == key { return .Some(i) } }
+    .None
+}
+
+priv fn Server.session_position(s: Server, id: u64) -> Option<u64> {
+    for i in 0..s.sessions.len() { if s.sessions[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn Server.fresh_id(mut s: Server) -> jsonrpc.Id {
+    let id = jsonrpc.Id.int(s.next_id)
+    s.next_id += 1
+    id
+}
+
+priv fn status_of(code: i32) -> u16 {
+    if code == -32601 { 404 } else if code <= HEADER_MISMATCH && code >= UNSUPPORTED_VERSION { 400 } else { 200 }
+}
+
+priv fn cacheable(method: str) -> bool {
+    method == "server/discover" || method == "tools/list" || method == "prompts/list" || method == "resources/list"
+        || method == "resources/templates/list" || method == "resources/read"
+}
+
+/// Sends a result with the fields the client's revision requires, and forgets the request.
+priv fn Server.finish(mut s: Server, key: u64, result: str) {
+    let .Some(i) = s.position(key) else { return }
+    let text: str = result.clone()
+    if s.active[i].req.session.is_none() && s.active[i].req.method != "initialize" {
+        let interim = json_text(text, "resultType") == .Some("input_required")
+        if cacheable(s.active[i].req.method) && !interim {
+            text = with_default(text, "cacheScope", "\"private\"")
+            text = with_default(text, "ttlMs", "0")
+        }
+        text = with_default(text, "resultType", "\"complete\"")
+        text = with_meta(text, META_SERVER, std.json.encode(s.info))
+    }
+    s.out.push(Outgoing { to: .Request(key), text: encode_result(s.active[i].req.id, text), last: true })
+    let _ = try s.active.remove(i)
+}
+
+priv fn Server.fail_with(mut s: Server, key: u64, e: jsonrpc.RpcError, status: u16) {
+    let .Some(i) = s.position(key) else { return }
+    s.out.push(Outgoing { to: .Request(key), text: encode_error(s.active[i].req.id, e), last: true, status })
+    let _ = try s.active.remove(i)
+}
+
+/// Calls the handler again, with the answers to what it asked for.
+priv fn Server.again(mut s: Server, i: u64) {
+    let params: str = s.active[i].params.clone()
+    params = with_default(params, "inputResponses", std.json.encode(s.active[i].answers))
+    if s.active[i].state is .Some(state) { params = with_default(params, "requestState", std.json.encode(state)) }
+    let call: Result<ServerCall, jsonrpc.RpcError> = try ServerCall.decode(s.active[i].req.method, .Some(params))
+    match move call {
+        .Ok(c) => s.events.push(.Call { req: s.active[i].req.clone(), call: move c })
+        .Err(e) => s.reject(s.active[i].req.key, e)
+    }
+}
+
+priv fn Server.admit_stateless(mut s: Server, i: u64, r: jsonrpc.Request, meta: str, version: str) fails { jsonrpc.RpcError } {
+    s.active[i].req.session = .None
+    if version != LATEST { fail s.unsupported_version(version) }
+    let .Some(raw) = json_field(meta, META_CAPABILITIES) else { fail jsonrpc.RpcError.invalid_params("invalid params: `_meta` lacks $META_CAPABILITIES") }
+    s.active[i].req.client = params_of<ClientCapabilities>(raw)?
+    if json_field(meta, META_CLIENT) is .Some(info) { s.active[i].req.client_info = .Some(params_of<Implementation>(info)?) }
+    s.active[i].req.meta = (try { std.json.decode<std.json.Value>(meta)? }).ok()
+    if !ServerCall.eras(r.method).1 && !s.extension_method(r.method) { fail jsonrpc.RpcError.method_not_found_name(r.method) }
+    s.check_capability(r.method)?
+    let call = ServerCall.decode(r.method, r.params)?
+    if json_field(r.params ?? "{}", "inputResponses") is .Some(answers) {
+        for (name, value) in members(answers) ?? [] {
+            if !value.trim().starts_with("{") { fail jsonrpc.RpcError.invalid_params("invalid params: the input response `$name` should be an object") }
+        }
+    }
+    let tasks = r.method.starts_with("tasks/") || (if call is .SubscriptionsListen(p) { p.notifications.task_ids.len() > 0 } else { false })
+    if tasks && !takes_tasks(s.active[i].req) { fail needs_tasks() }
+    match call {
+        .Discover(_) => {
+            let result = DiscoverResult {
+                supported_versions: s.versions(), capabilities: s.capabilities.clone(), instructions: s.instructions.clone(),
+                ttl_ms: s.discover_ttl_ms, cache_scope: .Public, result_type: "complete",
+            }
+            s.reply(s.active[i].req.key, result)
+        }
+        .SubscriptionsListen(p) => s.listen(i, p.notifications)
+        _ => s.events.push(.Call { req: s.active[i].req.clone(), call: call.clone() })
+    }
+}
+
+priv fn Server.admit_legacy(mut s: Server, i: u64, r: jsonrpc.Request, meta: Option<str>) fails { jsonrpc.RpcError } {
+    if meta is .Some(m) { s.active[i].req.meta = (try { std.json.decode<std.json.Value>(m)? }).ok() }
+    let key = s.active[i].req.key
+    if r.method == "initialize" {
+        if s.active[i].req.session.is_some() { fail jsonrpc.RpcError.invalid_request_msg("already initialized") }
+        let p = params_of<InitializeRequestParams>(r.params ?? "{}")?
+        if !s.legacy { fail s.unsupported_version(p.protocol_version) }
+        let version: str = if legacy_versions().contains(p.protocol_version) { p.protocol_version.clone() } else { legacy_versions()[0].clone() }
+        s.sessions.push(Session {
+            id: key, token: "", version: version.clone(), client: p.capabilities.clone(), client_info: p.client_info.clone(), level: .Debug,
+            resources: Vec.new(), principal: s.active[i].req.principal.clone(),
+        })
+        s.reply(key, InitializeResult { protocol_version: move version, capabilities: s.capabilities.clone(), server_info: s.info.clone(), instructions: s.instructions.clone() })
+        return
+    }
+    if r.method == "ping" && s.legacy {
+        s.active[i].req.session = .Some(0)  // answered without the fields of the stateless revision
+        s.reply(key, EmptyResult {})
+        return
+    }
+    let .Some(id) = s.active[i].req.session else {
+        fail jsonrpc.RpcError.invalid_params("invalid params: `_meta` lacks $META_VERSION, and no session is open (supported versions: ${std.text.join(s.versions(), ", ")})")
+    }
+    let .Some(k) = s.session_position(id) else { fail jsonrpc.RpcError.invalid_request_msg("no such session") }
+    s.active[i].req.version = s.sessions[k].version.clone()
+    s.active[i].req.client = s.sessions[k].client.clone()
+    s.active[i].req.client_info = .Some(s.sessions[k].client_info.clone())
+    let call = ServerCall.decode(r.method, r.params)?
+    if !ServerCall.eras(r.method).0 && !(call is .Other { .. } && s.extension_method(r.method)) { fail jsonrpc.RpcError.method_not_found_name(r.method) }
+    s.check_capability(r.method)?
+    match call {
+        .SetLevel(p) => {
+            s.sessions[k].level = p.level
+            s.reply(key, EmptyResult {})
+        }
+        .Subscribe(p) => {
+            if !s.sessions[k].resources.contains(p.uri) { s.sessions[k].resources.push(p.uri.clone()) }
+            s.reply(key, EmptyResult {})
+        }
+        .Unsubscribe(p) => {
+            let kept: Vec<str> = Vec.new()
+            for uri in s.sessions[k].resources { if uri != p.uri { kept.push(uri.clone()) } }
+            s.sessions[k].resources = move kept
+            s.reply(key, EmptyResult {})
+        }
+        _ => s.events.push(.Call { req: s.active[i].req.clone(), call: call.clone() })
+    }
+}
+
+/// Methods outside the protocol reach the handler only when the server declares an extension.
+priv fn Server.extension_method(s: Server, method: str) -> bool {
+    if s.capabilities.extensions is .Some(x) {
+        if method.starts_with("tasks/") { return x.contains(TASKS_EXTENSION) && (method == "tasks/get" || method == "tasks/update" || method == "tasks/cancel") }
+        x.len() > 0 && !(ServerCall.eras(method).0 || ServerCall.eras(method).1)
+    } else { false }
+}
+
+priv fn Server.check_capability(s: Server, method: str) fails { jsonrpc.RpcError } {
+    let c = s.capabilities
+    let ok = if method.starts_with("tools/") { c.tools.is_some() }
+        else if method.starts_with("prompts/") { c.prompts.is_some() }
+        else if method.starts_with("resources/") { c.resources.is_some() }
+        else if method.starts_with("completion/") { c.completions.is_some() }
+        else if method.starts_with("logging/") { c.logging.is_some() }
+        else { true }
+    if !ok { fail jsonrpc.RpcError.method_not_found_name(method) }
+}
+
+/// The revisions this server speaks, newest first.
+pub fn Server.versions(s: Server) -> Vec<str> { if s.legacy { supported_versions() } else { [LATEST.clone()] } }
+
+priv fn Server.unsupported_version(s: Server, asked: str) -> jsonrpc.RpcError {
+    let data = std.json.object()
+    data.push("supported", std.json.decode<std.json.Value>(std.json.encode(s.versions())) ?? std.json.object().finish())
+    data.push("requested", .Str(asked.clone()))
+    jsonrpc.RpcError.with_data(UNSUPPORTED_VERSION, "unsupported protocol version $asked", data.finish())
+}
+
+priv fn can_answer(c: ClientCapabilities, input: InputRequest) -> bool {
+    match input {
+        .CreateMessage(_) => c.sampling.is_some()
+        .ListRoots(_) => c.roots.is_some()
+        .Elicit(p) => if c.elicitation is .Some(e) {
+            // An empty object means forms only.
+            if p is .URL(_) { e.url.is_some() } else { e.form.is_some() || e.url.is_none() }
+        } else { false }
+    }
+}
+
+priv fn capability_of(input: InputRequest) -> str {
+    match input { .CreateMessage(_) => "sampling", .ListRoots(_) => "roots", .Elicit(_) => "elicitation" }
+}
+
+priv fn severity(level: LoggingLevel) -> u8 {
+    match level { .Debug => 0, .Info => 1, .Notice => 2, .Warning => 3, .Error => 4, .Critical => 5, .Alert => 6, .Emergency => 7 }
+}
+
+// --- Subscriptions ------------------------------------------------------------------------------
+
+priv enum Topic {
+    Tools
+    Prompts
+    Resources
+    Resource(str)
+    Task(str)
+}
+
+priv fn yes(b: Option<bool>) -> bool { b ?? false }
+
+/// Opens a subscription with the part of the filter this server can honor.
+priv fn Server.listen(mut s: Server, i: u64, asked: SubscriptionFilter) {
+    let agreed = SubscriptionFilter {}
+    if s.capabilities.tools is .Some(c) && yes(c.list_changed) && yes(asked.tools_list_changed) { agreed.tools_list_changed = .Some(true) }
+    if s.capabilities.prompts is .Some(c) && yes(c.list_changed) && yes(asked.prompts_list_changed) { agreed.prompts_list_changed = .Some(true) }
+    if s.capabilities.resources is .Some(c) {
+        if yes(c.list_changed) && yes(asked.resources_list_changed) { agreed.resources_list_changed = .Some(true) }
+        if yes(c.subscribe) { agreed.resource_subscriptions = asked.resource_subscriptions.clone() }
+    }
+    if s.capabilities.extensions is .Some(x) && x.contains(TASKS_EXTENSION) { agreed.task_ids = asked.task_ids.clone() }
+    let req = s.active[i].req.clone()
+    let params = SubscriptionsAcknowledgedNotificationParams { notifications: agreed.clone() }
+    s.active[i].listen = .Some(move agreed)
+    let text = with_meta(std.json.encode(params), META_SUBSCRIPTION, std.json.encode(req.id))
+    s.out.push(Outgoing { to: .Request(req.key), text: encode_note("notifications/subscriptions/acknowledged", text) })
+}
+
+priv fn wanted(f: SubscriptionFilter, topic: Topic) -> bool {
+    match topic {
+        .Tools => yes(f.tools_list_changed)
+        .Prompts => yes(f.prompts_list_changed)
+        .Resources => yes(f.resources_list_changed)
+        .Resource(uri) => f.resource_subscriptions.contains(uri)
+        .Task(id) => f.task_ids.contains(id)
+    }
+}
+
+priv fn Server.broadcast(mut s: Server, method: str, params: str, topic: Topic) {
+    let out: Vec<Outgoing> = Vec.new()
+    for a in s.active {
+        if a.listen is .Some(f) && wanted(f, topic) {
+            out.push(Outgoing { to: .Request(a.req.key), text: encode_note(method, with_meta(params, META_SUBSCRIPTION, std.json.encode(a.req.id))) })
+        }
+    }
+    for x in s.sessions {
+        let wants = match topic { .Resource(uri) => x.resources.contains(uri), .Task(_) => false, _ => true }
+        if wants { out.push(Outgoing { to: .Session(x.id), text: encode_note(method, params) }) }
+    }
+    for o in move out { s.out.push(move o) }
+}

@@ -1,0 +1,158 @@
+/// The HTTP headers that repeat parts of a request: `Mcp-Method`, `Mcp-Name` and `Mcp-Param-*`.
+namespace mcp
+
+/// An `x-mcp-header` annotation of a tool's schema that breaks the rules for it.
+@derive(std.Eq, std.Show)
+pub struct BadHeader {
+    pub tool: str
+    pub why: str
+}
+
+/// A tool parameter that clients repeat in an HTTP header.
+@derive(std.Eq)
+pub struct ParamHeader {
+    /// The header's name after `Mcp-Param-`.
+    pub name: str
+    /// Where the value is in the arguments.
+    pub path: Vec<str>
+}
+
+const SAFE_INTEGER: f64 = 9_007_199_254_740_991.0
+
+/// The parameters of a tool that belong into headers. Clients have to leave out a tool for which
+/// this fails.
+pub fn param_headers(tool: Tool) -> Vec<ParamHeader> fails { BadHeader } {
+    let out: Vec<ParamHeader> = Vec.new()
+    let raw = std.json.encode(tool)
+    if json_field(raw, "inputSchema") is .Some(schema) {
+        let path: Vec<str> = Vec.new()
+        collect(tool.name, schema, true, mut path, mut out)?
+    }
+    move out
+}
+
+/// Walks a schema. `direct` is false once the way led through anything but `properties`.
+priv fn collect(tool: str, schema: str, direct: bool, mut path: Vec<str>, mut out: Vec<ParamHeader>) fails { BadHeader } {
+    if members(schema) is .Some(all) {
+        for (key, value) in all {
+            if key == "x-mcp-header" {
+                let name: str = (try { std.json.decode<str>(value)? }).ok() ?? ""
+                if !direct || path.len() == 0 { fail BadHeader { tool: tool.clone(), why: "x-mcp-header is only allowed on properties reachable through `properties`" } }
+                if name.len() == 0 || !std.bytes.of_str(name).view_of().all(|b| http.is_tchar(b)) { fail BadHeader { tool: tool.clone(), why: "`$name` is no header name" } }
+                let kind = json_text(schema, "type") ?? ""
+                if kind != "string" && kind != "integer" && kind != "boolean" { fail BadHeader { tool: tool.clone(), why: "`$name` is on a parameter that is no string, integer or boolean" } }
+                for h in out { if std.text.ascii_lower_str(h.name) == std.text.ascii_lower_str(name) { fail BadHeader { tool: tool.clone(), why: "`$name` is used twice" } } }
+                out.push(ParamHeader { name: move name, path: path.clone() })
+            } else if key == "properties" {
+                for (name, inner) in members(value) ?? [] {
+                    path.push(name.clone())
+                    collect(tool, inner, direct, mut path, mut out)?
+                    let _ = try path.pop()
+                }
+            } else if key != "default" && key != "const" && key != "enum" && key != "examples" {
+                collect(tool, value, false, mut path, mut out)?
+            }
+        }
+    } else if elements(schema) is .Some(all) {
+        for inner in all { collect(tool, inner, false, mut path, mut out)? }
+    }
+}
+
+priv fn members(json: str) -> Option<Vec<(str, str)>> {
+    let read: Option<Vec<(str, str)>> = (try {
+        let c = std.json.Cursor.new(json)
+        if !(c.kind()? is .Object) { return .None }
+        let out: Vec<(str, str)> = Vec.new()
+        while c.next_field()? is .Some(f) { out.push((f.key_str()?, std.text.from_utf8_slice(f.value.raw()?)?)) }
+        move out
+    }).ok()
+    move read
+}
+
+priv fn elements(json: str) -> Option<Vec<str>> {
+    let read: Option<Vec<str>> = (try {
+        let c = std.json.Cursor.new(json)
+        if !(c.kind()? is .Array) { return .None }
+        let out: Vec<str> = Vec.new()
+        while c.next_elem()? is .Some(e) { out.push(std.text.from_utf8_slice(e.raw()?)?) }
+        move out
+    }).ok()
+    move read
+}
+
+/// The value of a parameter as header text, or `.None` when it is missing, null or not simple.
+priv fn param_text(arguments: str, path: [str]) -> Option<str> {
+    let at: str = arguments.clone()
+    for key in path {
+        let next: Option<str> = json_field(at, key)
+        if next is .Some(v) { at = v.clone() } else { return .None }
+    }
+    let raw: str = at.trim().clone()
+    if raw == "null" || raw.starts_with("{") || raw.starts_with("[") { return .None }
+    if raw.starts_with("\"") { (try { std.json.decode<str>(raw)? }).ok() } else { .Some(move raw) }
+}
+
+/// Text for a header: as it is, or as `=?base64?…?=` when a header cannot hold it.
+pub fn header_text(value: str) -> str {
+    let plain = value.trim() == value && !(value.starts_with("=?base64?") && value.ends_with("?="))
+    for b in std.bytes.of_str(value) { if (b < 0x20 && b != 0x09) || b > 0x7e { plain = false } }
+    if plain { value.clone() } else { "=?base64?${std.enc.base64_str(std.bytes.of_str(value), .Standard)}?=" }
+}
+
+/// Reads what [[header_text]] wrote; `.None` when it is malformed.
+pub fn header_value(text: str) -> Option<str> {
+    for b in std.bytes.of_str(text) { if (b < 0x20 && b != 0x09) || b > 0x7e { return .None } }
+    if !(text.starts_with("=?base64?") && text.ends_with("?=") && text.len() >= 11) { return .Some(text.clone()) }
+    let inner = text[9..text.len() - 2]
+    (try { std.text.from_utf8_slice(std.enc.base64_decode_vec(std.bytes.of_str(inner), .Standard)?)? }).ok()
+}
+
+/// What `Mcp-Name` has to say for this request, if it needs one.
+priv fn name_header(method: str, params: str) -> Option<str> {
+    match method {
+        "tools/call" | "prompts/get" => json_text(params, "name"),
+        "resources/read" => json_text(params, "uri"),
+        "tasks/get" | "tasks/update" | "tasks/cancel" => json_text(params, "taskId"),
+        _ => .None,
+    }
+}
+
+priv fn same_value(header: str, body: str) -> bool {
+    if header == body { return true }
+    let a: Option<f64> = (try std.num.parse_f64(header)).ok()
+    let b: Option<f64> = (try std.num.parse_f64(body)).ok()
+    if a is .Some(x) && b is .Some(y) { x == y && x <= SAFE_INTEGER && x >= -SAFE_INTEGER } else { false }
+}
+
+/// Checks the headers of a request that carries its own protocol version.
+priv fn check_headers(s: Server, h: HttpRequest, r: jsonrpc.Request) fails { jsonrpc.RpcError } {
+    let params: str = r.params ?? "{}"
+    let version: Option<str> = if json_field(params, "_meta") is .Some(meta) { json_text(meta, META_VERSION) } else { .None }
+    // Without a version in the body, that is the error to report.
+    let .Some(v) = version else { return }
+    same_header(h, "MCP-Protocol-Version", .Some(v.clone()), false)?
+    if v != LATEST { return }
+    same_header(h, "Mcp-Method", .Some(r.method.clone()), false)?
+    let name = name_header(r.method, params)
+    if name is .Some(n) { same_header(h, "Mcp-Name", .Some(n.clone()), false)? }
+    if r.method == "tools/call" {
+        let arguments: str = json_field(params, "arguments") ?? "{}"
+        for p in s.param_headers.get_cloned(name ?? "") ?? [] {
+            same_header(h, "Mcp-Param-${p.name}", param_text(arguments, p.path), !(json_field(arguments, p.path[0]) ?? "").starts_with("\""))?
+        }
+    }
+}
+
+priv fn same_header(h: HttpRequest, name: str, body: Option<str>, number: bool) fails { jsonrpc.RpcError } {
+    let found: Vec<str> = h.all(name)
+    if found.len() > 1 { fail mismatch("$name is there more than once") }
+    let .Some(want) = body else {
+        if found.len() == 1 { fail mismatch("$name has no value in the body") }
+        return
+    }
+    if found.len() == 0 { fail mismatch("$name is missing") }
+    let .Some(got) = header_value(found[0]) else { fail mismatch("$name is malformed") }
+    if got != want && !(number && same_value(got, want)) { fail mismatch("$name says `$got`, the body `$want`") }
+}
+
+priv fn mismatch(why: str) -> jsonrpc.RpcError { jsonrpc.RpcError.new(HEADER_MISMATCH, "Header mismatch: $why") }

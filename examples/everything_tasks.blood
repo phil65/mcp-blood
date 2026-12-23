@@ -1,0 +1,88 @@
+/// The tools of the everything server that run as tasks.
+namespace mcp.everything
+
+priv struct Job {
+    task: str
+    /// `.None` for a call that is answered directly.
+    key: Option<u64> = .None
+    label: str
+}
+
+priv struct TaskState {
+    tasks: mcp.Tasks
+    jobs: Vec<Job> = Vec.new()
+}
+
+priv fn tools_and_tasks() -> Vec<mcp.Tool> {
+    let all = tools()
+    all.push(tool("greet", "Greets someone", "'name':{'type':'string'}", "'name'"))
+    all.push(tool("slow_compute", "Takes a number of seconds", "'seconds':{'type':'number'},'label':{'type':'string'}"))
+    all.push(tool("confirm_delete", "Asks before it deletes", "'filename':{'type':'string'}"))
+    all.push(tool("multi_input", "Asks for two things"))
+    all.push(tool("failing_job", "Fails, and only as a task"))
+    all.push(tool("protocol_error_job", "Fails with a protocol error"))
+    all.push(tool("test_tool_with_task", "Asks for a name, then works as a task"))
+    move all
+}
+
+priv fn TaskState.later(mut t: TaskState, mut server: mcp.Server, task: str, label: str, ms: u64) {
+    t.jobs.push(Job { task: task.clone(), label: label.clone() })
+    server.timer(t.jobs.len() - 1, ms)
+}
+
+/// Handles the tools above; `false` for all others.
+priv fn task_tool(mut t: TaskState, req: mcp.Req, p: mcp.CallToolRequestParams, mut server: mcp.Server) -> bool {
+    let k = req.key
+    let args: str = if p.arguments is .Some(a) { std.json.encode(a) } else { "{}" }
+    match p.name {
+        "greet" => server.reply(k, mcp.text_result("Hello, ${mcp.json_text(args, "name") ?? "you"}!")),
+        "slow_compute" => {
+            let seconds: f64 = std.num.parse_f64(mcp.json_field(args, "seconds") ?? "1") ?? 1.0
+            let ms = (seconds * 1000.0).to_u64()
+            if !mcp.takes_tasks(req) {
+                t.jobs.push(Job { task: "", key: .Some(k), label: "slow_compute" })
+                server.timer(t.jobs.len() - 1, ms)
+            } else if t.tasks.start(mut server, req) is .Some(id) { t.later(mut server, id, "slow_compute", ms) }
+        }
+        "confirm_delete" => if t.tasks.start(mut server, req) is .Some(id) {
+            t.tasks.ask(mut server, id, one("confirm", form("Delete ${mcp.json_text(args, "filename") ?? "the file"}?", "'confirm':{'type':'boolean'}", "confirm")))
+        },
+        "multi_input" => if t.tasks.start(mut server, req) is .Some(id) {
+            let both = one("first", form("First?", "'value':{'type':'string'}"))
+            both.insert("second", form("Second?", "'value':{'type':'string'}"))
+            t.tasks.ask(mut server, id, both)
+        },
+        "failing_job" | "protocol_error_job" => if t.tasks.start(mut server, req) is .Some(id) { t.later(mut server, id, p.name, 100) },
+        "test_tool_with_task" => if answer(p.input_responses, "user_name") is .Some(a) {
+            if t.tasks.start(mut server, req) is .Some(id) { t.later(mut server, id, "Hello, ${filled(a, "name")}!", 100) }
+        } else { server.ask(k, one("user_name", form("What is your name?", "'name':{'type':'string'}", "name"))) },
+        _ => return false,
+    }
+    true
+}
+
+priv fn task_timer(mut t: TaskState, n: u64, mut server: mcp.Server) {
+    let task: str = t.jobs[n].task.clone()
+    let label: str = t.jobs[n].label.clone()
+    if t.jobs[n].key is .Some(k) {
+        server.reply(k, mcp.text_result("computed"))
+        return
+    }
+    match label {
+        "failing_job" => t.tasks.complete(mut server, task, mcp.CallToolResult { content: [mcp.text("this job always fails")], is_error: .Some(true) }),
+        "protocol_error_job" => t.tasks.fail_with(mut server, task, jsonrpc.RpcError.internal_error("this job breaks the protocol")),
+        _ => t.tasks.complete(mut server, task, mcp.text_result(label)),
+    }
+}
+
+/// Handles requests about tasks; `false` for all others.
+priv fn task_call(mut t: TaskState, req: mcp.Req, call: mcp.ServerCall, mut server: mcp.Server) -> bool {
+    match t.tasks.serve(mut server, req, call) {
+        .NotTask => false
+        .Answered { task, .. } => {
+            t.tasks.complete(mut server, task, mcp.text_result("done"))
+            true
+        }
+        _ => true
+    }
+}

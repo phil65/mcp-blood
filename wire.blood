@@ -1,0 +1,61 @@
+/// Helpers shared by the generated codecs in `schema.blood`.
+namespace mcp.wire
+
+pub fn missing(key: str) -> std.json.Bad {
+    std.json.Bad { at: 0, field: .Some(key.clone()), expected: "a required field", found: .Missing }
+}
+
+pub fn unexpected(key: str, expected: str) -> std.json.Bad {
+    std.json.Bad { at: 0, field: .Some(key.clone()), expected: expected.clone(), found: .Str }
+}
+
+/// Decodes all of `raw`, one complete JSON value.
+pub fn decode<T: std.Json>(raw: [u8]) -> T fails { std.json.Bad } {
+    let at: u64 = 0
+    std.Json.from_json_at<T>(raw, mut at, 0)?
+}
+
+/// The discriminator `key` of an object, or `.None` when it is missing or `null`.
+pub fn tag(raw: [u8], key: str) -> Option<str> fails { std.json.Bad } {
+    std.json.Cursor.new(raw).opt_str(key)?
+}
+
+/// The raw value of `key`, or `{}` when it is missing.
+pub fn part(raw: [u8], key: str) -> Vec<u8> fails { std.json.Bad } {
+    if std.json.Cursor.new(raw).get_field(key)? is .Some(v) { v.raw()?.to_vec() } else { std.bytes.of_str("{}") }
+}
+
+/// Checks a field that can hold only `value`.
+pub fn expect(raw: [u8], key: str, value: str, required: bool) fails { std.json.Bad } {
+    match tag(raw, key)? {
+        .Some(found) => if found != value { fail unexpected(key, value) }
+        .None => if required { fail missing(key) }
+    }
+}
+
+/// A list, or a single element standing for a list of one.
+pub fn one_or_many<T: std.Json>(raw: [u8]) -> Vec<T> fails { std.json.Bad } {
+    if raw.len() > 0 && raw[0] == '[' { return decode<Vec<T>>(raw)? }
+    [decode<T>(raw)?]
+}
+
+priv fn key(mut out: [u8], mut at: u64, mut first: bool, name: str) {
+    if !first { std.json.put(mut out, mut at, ",") }
+    first = false
+    std.json.put_str(mut out, mut at, name)
+    std.json.put(mut out, mut at, ":")
+}
+
+pub fn field<T: std.Json>(mut out: [u8], mut at: u64, mut first: bool, name: str, v: T) {
+    key(mut out, mut at, mut first, name)
+    std.Json.to_json(v, mut out, mut at)
+}
+
+pub fn field_opt<T: std.Json>(mut out: [u8], mut at: u64, mut first: bool, name: str, v: Option<T>) {
+    if v is .Some(x) { field(mut out, mut at, mut first, name, x) }
+}
+
+/// Revisions before 2025-11-25 know only a single element, so a list of one is written as such.
+pub fn field_many<T: std.Json>(mut out: [u8], mut at: u64, mut first: bool, name: str, v: Vec<T>) {
+    if v.len() == 1 { field(mut out, mut at, mut first, name, v[0]) } else { field(mut out, mut at, mut first, name, v) }
+}

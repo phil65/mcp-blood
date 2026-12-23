@@ -1,0 +1,324 @@
+/// A server with one of everything, for the official conformance suite and as a sample.
+///
+///     blood build mcp.everything.main -o build/everything-server
+///     build/everything-server 3000    # HTTP on this port
+///     build/everything-server         # stdio
+///
+/// JSON is written with `'` for `"` here.
+namespace mcp.everything
+
+const IMAGE: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=="
+const AUDIO: str = "UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAAB9AAACABAAZGF0YQIAAAA="
+
+priv struct State {
+    /// Requests that are waiting, with the step to take next.
+    steps: Map<u64, u64> = Map.new()
+    calls: Map<u64, mcp.CallToolRequestParams> = Map.new()
+    secret: Vec<u8> = []
+    tasks: TaskState
+}
+
+priv fn json<T: std.Json + std.Clone>(text: str) -> T {
+    let raw = text.replace("'", "\"")
+    let value: Vec<T> = (try std.json.decode<Vec<T>>("[$raw]")).ok() ?? []
+    value[0].clone()  // stops the program if a sample in this file is broken
+}
+
+priv fn tool(name: str, description: str, properties: str = "", required: str = "") -> mcp.Tool {
+    let must: str = if required == "" { "" } else { ",'required':[$required]" }
+    json("{'name':'$name','description':'$description','inputSchema':{'type':'object','properties':{$properties}$must}}")
+}
+
+priv fn tools() -> Vec<mcp.Tool> {
+    [
+        tool("test_simple_text", "Answers with text"),
+        tool("test_image_content", "Answers with an image"),
+        tool("test_audio_content", "Answers with audio"),
+        tool("test_embedded_resource", "Answers with a resource"),
+        tool("test_multiple_content_types", "Answers with text, an image and a resource"),
+        tool("test_tool_with_logging", "Logs while it works"),
+        tool("test_tool_with_progress", "Reports progress"),
+        tool("test_error_handling", "Always fails"),
+        tool("test_reconnection", "Hangs up in the middle of the call"),
+        tool("test_sampling", "Asks the model of the client", "'prompt':{'type':'string'}", "'prompt'"),
+        tool("test_elicitation", "Asks the user", "'message':{'type':'string'}", "'message'"),
+        tool("test_elicitation_sep1034_defaults", "Asks with default values"),
+        tool("test_elicitation_sep1330_enums", "Asks with every kind of choice"),
+        json("{'name':'json_schema_2020_12_tool','description':'Has a schema with everything','inputSchema':{'$$schema':'https://json-schema.org/draft/2020-12/schema','type':'object','$$defs':{'address':{'$$anchor':'addressDef','type':'object','properties':{'street':{'type':'string'},'city':{'type':'string'}}}},'properties':{'name':{'type':'string'},'address':{'$$ref':'#/$$defs/address'},'contactMethod':{'type':'string','enum':['phone','email']},'phone':{'type':'string'},'email':{'type':'string'}},'allOf':[{'anyOf':[{'required':['phone']},{'required':['email']}]}],'if':{'properties':{'contactMethod':{'const':'phone'}},'required':['contactMethod']},'then':{'required':['phone']},'else':{'required':['email']},'additionalProperties':false}}"),
+        tool("test_missing_capability", "Needs sampling"),
+        tool("test_input_required_result_elicitation", "Asks for a name"),
+        tool("test_input_required_result_sampling", "Asks the model of the client"),
+        tool("test_input_required_result_list_roots", "Asks for the roots"),
+        tool("test_input_required_result_request_state", "Passes state through the client"),
+        tool("test_input_required_result_multiple_inputs", "Asks for three things at once"),
+        tool("test_input_required_result_multi_round", "Asks twice"),
+        tool("test_input_required_result_tampered_state", "Signs its state"),
+        tool("test_input_required_result_capabilities", "Asks only for what the client can do"),
+        tool("test_streaming_elicitation", "Reports progress before it asks"),
+        tool("test_logging_tool", "Logs if the client wants it"),
+        tool("test_trigger_tool_change", "Announces a change of the tools"),
+        tool("test_trigger_prompt_change", "Announces a change of the prompts"),
+        tool("test_x_mcp_header", "Has parameters that are repeated in headers",
+            "'region':{'type':'string','x-mcp-header':'Region'},'count':{'type':'integer','x-mcp-header':'Count'},'dry':{'type':'boolean','x-mcp-header':'Dry'},'query':{'type':'string'}"),
+    ]
+}
+
+priv fn form(message: str, properties: str, required: str = "") -> mcp.InputRequest {
+    let must: str = if required == "" { "" } else { ",'required':['$required']" }
+    json("{'method':'elicitation/create','params':{'message':'$message','requestedSchema':{'type':'object','properties':{$properties}$must}}}")
+}
+
+priv fn sample(prompt: str) -> mcp.InputRequest {
+    .CreateMessage(mcp.CreateMessageRequestParams { max_tokens: 100, messages: [
+        mcp.SamplingMessage { role: .User, content: [.Text(mcp.TextContent { text: prompt.clone() })] },
+    ] })
+}
+
+priv fn roots() -> mcp.InputRequest { .ListRoots(mcp.RequestParams {}) }
+
+priv fn one(name: str, input: mcp.InputRequest) -> Map<str, mcp.InputRequest> {
+    let m: Map<str, mcp.InputRequest> = Map.new()
+    m.insert(name.clone(), input.clone())
+    move m
+}
+
+/// The JSON of an answer the client gave, or `{}`.
+priv fn answer(answers: Option<Map<str, std.json.Value>>, name: str) -> Option<str> {
+    let .Some(all) = answers else { return .None }
+    if all.get_view(name) is .Some(v) { .Some(std.json.encode(v)) } else { .None }
+}
+
+/// A field of the form the user filled in.
+priv fn filled(reply: str, field: str) -> str { mcp.json_text(mcp.json_field(reply, "content") ?? "{}", field) ?? "unknown" }
+
+/// The text the client's model wrote.
+priv fn sampled(reply: str) -> str {
+    let r: Option<mcp.CreateMessageResult> = (try std.json.decode<mcp.CreateMessageResult>(reply)).ok()
+    if r is .Some(x) { for c in x.content { if c is .Text(t) { return t.text.clone() } } }
+    "no answer"
+}
+
+priv fn count_roots(reply: str) -> u64 {
+    let r: Option<mcp.ListRootsResult> = (try std.json.decode<mcp.ListRootsResult>(reply)).ok()
+    if r is .Some(x) { x.roots.len() } else { 0 }
+}
+
+priv fn sign(s: State, text: str) -> str {
+    let mac: str = std.enc.base64_str(std.crypto.hmac_sha256(s.secret, std.bytes.of_str(text)), .Url)
+    "$mac.$text"
+}
+
+/// The text in a signed state, or `.None` if someone changed it.
+priv fn verified(s: State, state: str) -> Option<str> {
+    let dot = state.find(".") ?? 0
+    let text: str = state[std.num.min(dot + 1, state.len())..state.len()].clone()
+    if sign(s, text) == state { .Some(move text) } else { .None }
+}
+
+priv fn image() -> mcp.ContentBlock { .Image(mcp.ImageContent { data: IMAGE.clone(), mime_type: "image/png" }) }
+
+priv fn embedded(uri: str, kind: str, text: str) -> mcp.ContentBlock {
+    .EmbeddedResource(mcp.EmbeddedResource { resource: .Text(mcp.TextResourceContents { uri: uri.clone(), mime_type: .Some(kind.clone()), text: text.clone() }) })
+}
+
+priv fn result(content: Vec<mcp.ContentBlock>) -> mcp.CallToolResult { mcp.CallToolResult { content: content.clone() } }
+
+priv fn call_tool(mut s: State, req: mcp.Req, p: mcp.CallToolRequestParams, mut server: mcp.Server) {
+    let k = req.key
+    let args: str = if p.arguments is .Some(a) { std.json.encode(a) } else { "{}" }
+    let given = p.input_responses
+    let state: str = p.request_state ?? ""
+    match p.name {
+        "test_simple_text" => server.reply(k, mcp.text_result("This is a simple text response for testing.")),
+        "test_image_content" => server.reply(k, result([image()])),
+        "test_audio_content" => server.reply(k, result([.Audio(mcp.AudioContent { data: AUDIO.clone(), mime_type: "audio/wav" })])),
+        "test_embedded_resource" => server.reply(k, result([embedded("test://embedded-resource", "text/plain", "This is an embedded resource content.")])),
+        "test_multiple_content_types" => server.reply(k, result([
+            mcp.text("Multiple content types test:"), image(),
+            embedded("test://mixed-content-resource", "application/json", "{\"test\":\"data\",\"value\":123}"),
+        ])),
+        "test_error_handling" => server.tool_error(k, "This tool intentionally returns an error for testing"),
+        "test_tool_with_logging" | "test_tool_with_progress" | "test_reconnection" => {
+            s.calls.insert(k, p.clone())
+            s.steps.insert(k, 0)
+            step(mut s, req, mut server)
+        }
+        "test_sampling" => if answer(given, "sample") is .Some(a) { server.reply(k, mcp.text_result("LLM response: ${sampled(a)}")) }
+            else { server.ask(k, one("sample", sample(mcp.json_text(args, "prompt") ?? ""))) },
+        "test_elicitation" => if answer(given, "ask") is .Some(a) { server.reply(k, mcp.text_result("User response: $a")) }
+            else { server.ask(k, one("ask", form(mcp.json_text(args, "message") ?? "", "'response':{'type':'string'}", "response"))) },
+        "test_elicitation_sep1034_defaults" => if answer(given, "ask") is .Some(a) { server.reply(k, mcp.text_result("Elicitation completed: $a")) }
+            else { server.ask(k, one("ask", form("Please review", "'name':{'type':'string','default':'John Doe'},'age':{'type':'integer','default':30},'score':{'type':'number','default':95.5},'status':{'type':'string','enum':['active','inactive','pending'],'default':'active'},'verified':{'type':'boolean','default':true}"))) },
+        "test_elicitation_sep1330_enums" => if answer(given, "ask") is .Some(a) { server.reply(k, mcp.text_result("Elicitation completed: $a")) }
+            else { server.ask(k, one("ask", form("Please select", "'untitledSingle':{'type':'string','enum':['option1','option2','option3']},'titledSingle':{'type':'string','oneOf':[{'const':'value1','title':'First Option'},{'const':'value2','title':'Second Option'},{'const':'value3','title':'Third Option'}]},'legacyEnum':{'type':'string','enum':['opt1','opt2','opt3'],'enumNames':['Option One','Option Two','Option Three']},'untitledMulti':{'type':'array','minItems':1,'maxItems':3,'items':{'type':'string','enum':['option1','option2','option3']}},'titledMulti':{'type':'array','minItems':1,'maxItems':3,'items':{'anyOf':[{'const':'value1','title':'First Choice'},{'const':'value2','title':'Second Choice'},{'const':'value3','title':'Third Choice'}]}}"))) },
+        "json_schema_2020_12_tool" => server.reply(k, mcp.text_result("JSON Schema 2020-12 tool called with: $args")),
+        "test_missing_capability" => if req.client.sampling.is_some() { server.reply(k, mcp.text_result("Success")) }
+            else { server.reject(k, mcp.missing_capability(mcp.ClientCapabilities { sampling: .Some(mcp.ClientCapabilitiesSampling {}) })) },
+        "test_input_required_result_elicitation" => if answer(given, "user_name") is .Some(a) { server.reply(k, mcp.text_result("Hello, ${filled(a, "name")}!")) }
+            else { server.ask(k, one("user_name", form("What is your name?", "'name':{'type':'string'}", "name"))) },
+        "test_input_required_result_sampling" => if answer(given, "sample_request") is .Some(a) { server.reply(k, mcp.text_result("Sampling result: ${sampled(a)}")) }
+            else { server.ask(k, one("sample_request", sample("What is the capital of France?"))) },
+        "test_input_required_result_list_roots" => if answer(given, "roots_request") is .Some(a) { server.reply(k, mcp.text_result("Found ${count_roots(a)} root(s)")) }
+            else { server.ask(k, one("roots_request", roots())) },
+        "test_input_required_result_request_state" => if state == "request-state" && answer(given, "confirm").is_some() { server.reply(k, mcp.text_result("state-ok: requestState validated")) }
+            else { server.ask(k, one("confirm", form("Please confirm", "'ok':{'type':'boolean'}", "ok")), .Some("request-state")) },
+        "test_input_required_result_multiple_inputs" => {
+            if answer(given, "user_name") is .Some(a) && answer(given, "greeting") is .Some(b) && answer(given, "client_roots") is .Some(c) {
+                server.reply(k, mcp.text_result("Name: ${filled(a, "name")}; Greeting: ${sampled(b)}; Roots: ${count_roots(c)}"))
+                return
+            }
+            let all = one("user_name", form("What is your name?", "'name':{'type':'string'}", "name"))
+            all.insert("greeting", sample("Generate a greeting"))
+            all.insert("client_roots", roots())
+            server.ask(k, all, .Some("multiple-inputs"))
+        }
+        "test_input_required_result_multi_round" => {
+            if state == "round-1" && answer(given, "step1") is .Some(a) {
+                server.ask(k, one("step2", form("Step 2: What is your favorite color?", "'color':{'type':'string'}", "color")), .Some("round-2 ${filled(a, "name")}"))
+            } else if state.starts_with("round-2 ") && answer(given, "step2") is .Some(b) {
+                server.reply(k, mcp.text_result("Multi-round complete for ${state[8..state.len()]} who likes ${filled(b, "color")}"))
+            } else { server.ask(k, one("step1", form("Step 1: What is your name?", "'name':{'type':'string'}", "name")), .Some("round-1")) }
+        }
+        "test_input_required_result_tampered_state" => {
+            if state != "" && verified(s, state) != .Some("tamper-test") {
+                server.reject(k, jsonrpc.RpcError.invalid_params("requestState integrity check failed"))
+            } else if state != "" && answer(given, "confirm").is_some() { server.reply(k, mcp.text_result("integrity-ok: state verified")) }
+            else { server.ask(k, one("confirm", form("Please confirm", "'ok':{'type':'boolean'}", "ok")), .Some(sign(s, "tamper-test"))) }
+        }
+        "test_input_required_result_capabilities" => {
+            let all: Map<str, mcp.InputRequest> = Map.new()
+            if req.client.elicitation.is_some() { all.insert("elicit_input", form("Elicitation input", "'value':{'type':'string'}", "value")) }
+            if req.client.sampling.is_some() { all.insert("sample_input", sample("Sample request")) }
+            if given.is_some() || all.len() == 0 { server.reply(k, mcp.text_result("capabilities-ok")) }
+            else { server.ask(k, all, .Some(sign(s, "capabilities-test"))) }
+        }
+        "test_streaming_elicitation" => {
+            server.progress(k, 50.0, .Some(100.0))
+            server.reply(k, mcp.text_result("Streaming complete"))
+        }
+        "test_logging_tool" => {
+            server.log(k, .Info, "Diagnostic trace logging activated")
+            server.reply(k, mcp.text_result("Logging evaluated"))
+        }
+        "test_trigger_tool_change" => {
+            server.tools_changed()
+            server.reply(k, mcp.text_result("Mutation triggered"))
+        }
+        "test_trigger_prompt_change" => {
+            server.prompts_changed()
+            server.reply(k, mcp.text_result("Mutation triggered"))
+        }
+        "test_x_mcp_header" => server.reply(k, mcp.text_result("Called with $args")),
+        _ => if !task_tool(mut s.tasks, req, p, mut server) { server.reject(k, jsonrpc.RpcError.invalid_params("no such tool: ${p.name}")) },
+    }
+}
+
+/// Goes on with a tool that takes its time.
+priv fn step(mut s: State, req: mcp.Req, mut server: mcp.Server) {
+    let k = req.key
+    let n: u64 = s.steps.get_cloned(k) ?? 0
+    let name: str = if s.calls.get_view(k) is .Some(p) { p.name.clone() } else { "" }
+    s.steps.insert(k, n + 1)
+    let last: u64 = if name == "test_reconnection" { 1 } else { 3 }
+    if n == last {
+        let _ = s.steps.remove(k)
+        let _ = s.calls.remove(k)
+        server.reply(k, mcp.text_result(match name {
+            "test_reconnection" => "Reconnection test completed successfully.",
+            "test_tool_with_logging" => "Tool with logging executed successfully",
+            _ => "Tool with progress executed successfully",
+        }))
+        return
+    }
+    match name {
+        "test_reconnection" => server.hang_up(k, 100),
+        "test_tool_with_logging" => server.log(k, .Info, ["Tool execution started", "Tool processing data", "Tool execution completed"][n]),
+        _ => server.progress(k, n.to_f64() * 50.0, .Some(100.0), .Some("Completed step ${n * 50} of 100")),
+    }
+    server.wake_after(k, if name == "test_reconnection" { 200 } else { 50 })
+}
+
+priv fn read(uri: str) -> Option<mcp.ResourceContents> {
+    if uri.starts_with("test://template/") && uri.ends_with("/data") {
+        let id = uri[16..uri.len() - 5]
+        return .Some(.Text(mcp.TextResourceContents {
+            uri: uri.clone(), mime_type: .Some("application/json"), text: "{\"id\":\"$id\",\"templateTest\":true,\"data\":\"Data for ID: $id\"}",
+        }))
+    }
+    match uri {
+        "test://static-text" => .Some(.Text(mcp.TextResourceContents { uri: uri.clone(), mime_type: .Some("text/plain"), text: "This is the content of the static text resource." })),
+        "test://watched-resource" => .Some(.Text(mcp.TextResourceContents { uri: uri.clone(), mime_type: .Some("text/plain"), text: "Watched resource content" })),
+        "test://static-binary" => .Some(.Blob(mcp.BlobResourceContents { uri: uri.clone(), mime_type: .Some("image/png"), blob: IMAGE.clone() })),
+        _ => .None,
+    }
+}
+
+priv fn say(content: mcp.ContentBlock) -> mcp.PromptMessage { mcp.PromptMessage { role: .User, content: content.clone() } }
+
+priv fn prompt(req: mcp.Req, p: mcp.GetPromptRequestParams, mut server: mcp.Server) {
+    let k = req.key
+    let args = p.arguments ?? Map.new<str, str>()
+    let messages: Vec<mcp.PromptMessage> = match p.name {
+        "test_simple_prompt" => [say(mcp.text("This is a simple prompt for testing."))],
+        "test_prompt_with_arguments" => [say(mcp.text("Prompt with arguments: arg1='${args.get_cloned("arg1") ?? ""}', arg2='${args.get_cloned("arg2") ?? ""}'"))],
+        "test_prompt_with_embedded_resource" => [
+            say(embedded(args.get_cloned("resourceUri") ?? "test://example-resource", "text/plain", "Embedded resource content for testing.")),
+            say(mcp.text("Please process the embedded resource above.")),
+        ],
+        "test_prompt_with_image" => [say(image()), say(mcp.text("Please analyze the image above."))],
+        "test_input_required_result_prompt" => if answer(p.input_responses, "user_context") is .Some(a) { [say(mcp.text("Prompt with context: ${filled(a, "context")}"))] } else {
+            server.ask(k, one("user_context", form("What context should the prompt use?", "'context':{'type':'string'}", "context")))
+            return
+        },
+        _ => {
+            server.reject(k, jsonrpc.RpcError.invalid_params("no such prompt: ${p.name}"))
+            return
+        }
+    }
+    server.reply(k, mcp.GetPromptResult { messages: move messages })
+}
+
+priv fn handle(mut s: State, move event: mcp.ServerEvent, mut server: mcp.Server) {
+    match event {
+        .Call { req, call } => {
+            let k = req.key
+            match call {
+                .ListTools(_) => server.reply(k, mcp.ListToolsResult { tools: tools_and_tasks(), ttl_ms: .Some(300_000), cache_scope: .Some(.Public) })
+                .CallTool(p) => call_tool(mut s, req, p, mut server)
+                .ListResources(_) => server.reply(k, json<mcp.ListResourcesResult>("{'resources':[{'uri':'test://static-text','name':'static-text','mimeType':'text/plain'},{'uri':'test://static-binary','name':'static-binary','mimeType':'image/png'},{'uri':'test://watched-resource','name':'watched-resource','mimeType':'text/plain'}],'ttlMs':300000,'cacheScope':'public'}"))
+                .ListResourceTemplates(_) => server.reply(k, json<mcp.ListResourceTemplatesResult>("{'resourceTemplates':[{'uriTemplate':'test://template/{id}/data','name':'template','mimeType':'application/json'}],'ttlMs':300000,'cacheScope':'public'}"))
+                .ReadResource(p) => if read(p.uri) is .Some(r) { server.reply(k, mcp.ReadResourceResult { contents: [r.clone()], ttl_ms: .Some(300_000), cache_scope: .Some(.Private) }) }
+                    else { server.reject(k, mcp.resource_not_found(req, p.uri)) }
+                .ListPrompts(_) => server.reply(k, json<mcp.ListPromptsResult>("{'prompts':[{'name':'test_simple_prompt','description':'A prompt to test with'},{'name':'test_prompt_with_arguments','description':'A prompt to test with','arguments':[{'name':'arg1','required':true},{'name':'arg2','required':true}]},{'name':'test_prompt_with_embedded_resource','description':'A prompt to test with','arguments':[{'name':'resourceUri','required':true}]},{'name':'test_prompt_with_image','description':'A prompt to test with'},{'name':'test_input_required_result_prompt','description':'A prompt to test with'}],'ttlMs':300000,'cacheScope':'public'}"))
+                .GetPrompt(p) => prompt(req, p, mut server)
+                .Complete(_) => server.reply(k, json<mcp.CompleteResult>("{'completion':{'values':[],'total':0,'hasMore':false}}"))
+                _ => if !task_call(mut s.tasks, req, call, mut server) { server.reject(k, jsonrpc.RpcError.method_not_found_name(req.method)) }
+            }
+        }
+        .Wake(req) => step(mut s, req, mut server)
+        .Timer(n) => task_timer(mut s.tasks, n, mut server)
+        .Cancelled(req) => {
+            let _ = s.steps.remove(req.key)
+            let _ = s.calls.remove(req.key)
+        }
+        _ => {}
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let secret: Vec<u8> = std.sys.Random.bytes(32) ?? []
+        let s = State { secret: secret.clone(), tasks: TaskState { tasks: mcp.Tasks.new(secret) } }
+        let caps: mcp.ServerCapabilities = json("{'tools':{'listChanged':true},'prompts':{'listChanged':true},'resources':{'subscribe':true,'listChanged':true},'logging':{},'completions':{},'extensions':{'io.modelcontextprotocol/tasks':{}}}")
+        let server = mcp.Server.new(mcp.Implementation { name: "everything-blood", version: "0.1.0" }, caps)
+        let _ = try server.declare_tools(tools_and_tasks())
+        let ok = if args.len() > 0 {
+            let port: u16 = (std.num.parse_u64(args[0]) ?? 3000).to_u16()
+            std.sys.Stdio.eprintln("listening on http://localhost:$port/mcp")
+            let config = mcp.HttpConfig { address: .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, sse_path: .Some("/sse") }
+            (try mcp.serve_http(config, mut server, mut s, handle)).is_ok()
+        } else { (try mcp.serve_stdio(mut server, mut s, handle)).is_ok() }
+        if ok { 0 } else { 1 }
+    }
+}

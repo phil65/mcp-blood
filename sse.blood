@@ -1,0 +1,85 @@
+/// Reads Server-Sent Events. `http.SseParser` gives up on lines over 1 MiB, which an image in a
+/// tool result exceeds.
+namespace mcp
+
+const SSE_MAX: u64 = 268_435_456
+
+@derive(std.Eq)
+pub struct SseMessage {
+    pub event: str
+    pub data: str
+}
+
+pub struct SseReader {
+    priv input: std.bytes.Bytes
+    priv from: u64
+    priv scanned: u64
+    priv event: str
+    priv data: Option<str>
+    /// The ID to resume after, or empty.
+    pub last_id: str
+    /// How long to wait before connecting again, if the server said so.
+    pub retry_ms: Option<u64>
+}
+
+pub fn SseReader.new() -> SseReader {
+    SseReader { input: std.bytes.Bytes.new(), from: 0, scanned: 0, event: "", data: .None, last_id: "", retry_ms: .None }
+}
+
+/// Takes bytes cut anywhere. Gives `false` once a message gets too long.
+pub fn SseReader.feed(mut r: SseReader, bytes: [u8]) -> bool {
+    if r.from == r.input.len() {
+        r.input.clear()
+        r.from = 0
+        r.scanned = 0
+    } else if r.from > 65_536 && r.from > r.input.len() / 2 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(r.input.view_of()[r.from..r.input.len()])
+        r.scanned -= r.from
+        r.from = 0
+        r.input = move rest
+    }
+    r.input.push_bytes(bytes)
+    let held: u64 = if r.data is .Some(d) { d.len() } else { 0 }
+    r.input.len() + held <= SSE_MAX
+}
+
+/// The next complete event. Its ID and `retry` are in the reader; events without data only set
+/// those.
+pub fn SseReader.next(mut r: SseReader) -> Option<SseMessage> {
+    loop {
+        let n = r.input.len()
+        let end = r.scanned
+        while end < n && r.input.view_of()[end] != '\n' && r.input.view_of()[end] != '\r' { end += 1 }
+        r.scanned = end
+        // A CR at the end may be half of a CRLF.
+        if end == n || (r.input.view_of()[end] == '\r' && end + 1 == n) { return .None }
+        let line: str = std.text.from_utf8_lossy(r.input.view_of()[r.from..end])
+        end += if r.input.view_of()[end] == '\r' && r.input.view_of()[end + 1] == '\n' { 2 } else { 1 }
+        r.from = end
+        r.scanned = end
+        if line == "" {
+            let event: str = std.mem.replace(mut r.event, "")
+            let data: Option<str> = std.mem.replace(mut r.data, Option.None)
+            if move data is .Some(d) { if d != "" { return .Some(SseMessage { event: move event, data: d.clone() }) } }
+            continue
+        }
+        r.field(line)
+        continue
+    }
+}
+
+priv fn SseReader.field(mut r: SseReader, line: str) {
+    let colon: u64 = line.find(":") ?? line.len()
+    let name = line[0..colon]
+    let from = std.num.min(colon + 1, line.len())
+    if from < line.len() && line[from..from + 1] == " " { from += 1 }
+    let value = line[from..line.len()]
+    match name {
+        "event" => r.event = value.clone(),
+        "data" => r.data = .Some(if r.data is .Some(d) { "$d\n$value" } else { value.clone() }),
+        "id" => r.last_id = value.clone(),
+        "retry" => if (try std.num.parse_u64(value)).ok() is .Some(ms) { r.retry_ms = .Some(ms) },
+        _ => {}
+    }
+}

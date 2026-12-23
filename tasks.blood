@@ -1,0 +1,193 @@
+/// The tasks extension, `io.modelcontextprotocol/tasks`: requests that finish later.
+///
+/// Declare it under `extensions` in the server's capabilities, and answer a request with a
+/// [[TaskHandle]] if [[takes_tasks]]. Then [[ServerCall.GetTask]] (answer: [[DetailedTask]]),
+/// [[ServerCall.UpdateTask]] and [[ServerCall.CancelTask]] arrive. The tasks built into 2025-11-25
+/// are an older design; their types are [[Task]] and [[CreateTaskResult]].
+namespace mcp
+
+pub const TASKS_EXTENSION: str = "io.modelcontextprotocol/tasks"
+
+/// Whether the client takes a task in place of a result.
+pub fn takes_tasks(req: Req) -> bool { req.client.extensions is .Some(x) && x.contains(TASKS_EXTENSION) }
+
+/// The error for a client that has to take tasks and does not.
+pub fn needs_tasks() -> jsonrpc.RpcError {
+    let all = std.Map.new<str, std.json.Value>()
+    all.insert(TASKS_EXTENSION.clone(), std.json.object().finish())
+    missing_capability(ClientCapabilities { extensions: .Some(move all) })
+}
+
+/// What a request about a task means for the work behind it.
+pub enum TaskEvent {
+    /// The request is not about tasks.
+    NotTask
+    /// Answered, nothing to do.
+    Done
+    /// The client wants the task to stop. It is marked as cancelled already.
+    Cancel(str)
+    /// The client has answered everything [[Tasks.ask]] asked.
+    Answered { task: str, answers: std.Map<str, std.json.Value> }
+}
+
+priv struct TaskEntry {
+    task: DetailedTask
+    owner: Option<str>
+    /// In milliseconds since 1970.
+    created: i64
+    answers: std.Map<str, std.json.Value>
+}
+
+/// Keeps tasks in memory and speaks the extension's protocol for them.
+pub struct Tasks {
+    priv all: Vec<TaskEntry>
+    priv seed: Vec<u8>
+    priv count: u64
+}
+
+/// `seed` makes the task IDs unguessable: 32 random bytes.
+pub fn Tasks.new(seed: [u8]) -> Tasks { Tasks { all: Vec.new(), seed: seed.to_vec(), count: 0 } }
+
+priv fn stamp(ms: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000 }) }
+
+priv fn Tasks.position(t: Tasks, id: str) -> Option<u64> {
+    for i in 0..t.all.len() { if t.all[i].task.task_id == id { return .Some(i) } }
+    .None
+}
+
+/// Answers a request with a new task and gives its ID. A client that does not take tasks gets an
+/// error, and this gives `.None`; check [[takes_tasks]] to answer it directly instead.
+pub fn Tasks.start(mut t: Tasks, mut s: Server, req: Req, ttl_ms: Option<i64> = .Some(3_600_000), poll_interval_ms: i64 = 1000) -> Option<str> {
+    if !takes_tasks(req) {
+        s.reject(req.key, needs_tasks())
+        return .None
+    }
+    t.expire(s.wall_ms)
+    t.count += 1
+    let id: str = std.enc.base64_str(std.crypto.hmac_sha256(t.seed, std.bytes.of_str("${t.count} ${s.wall_ms}")), .Url)
+    let now = stamp(s.wall_ms)
+    let task = DetailedTask {
+        task_id: id.clone(), status: .Working, created_at: now.clone(), last_updated_at: now.clone(), ttl_ms, poll_interval_ms: .Some(poll_interval_ms),
+    }
+    t.all.push(TaskEntry { task: move task, owner: req.principal.clone(), created: s.wall_ms, answers: std.Map.new<str, std.json.Value>() })
+    s.reply(req.key, TaskHandle {
+        task_id: id.clone(), status: .Working, created_at: now.clone(), last_updated_at: now.clone(), ttl_ms, poll_interval_ms: .Some(poll_interval_ms),
+    })
+    .Some(move id)
+}
+
+/// Whether a task still runs.
+pub fn Tasks.is_open(t: Tasks, id: str) -> bool {
+    if t.position(id) is .Some(i) { t.all[i].task.status is .Working || t.all[i].task.status is .InputRequired } else { false }
+}
+
+/// Forgets the tasks whose time is over.
+pub fn Tasks.expire(mut t: Tasks, now_ms: i64) {
+    let i: u64 = 0
+    while i < t.all.len() {
+        let over = if t.all[i].task.ttl_ms is .Some(ttl) { now_ms - t.all[i].created > ttl } else { false }
+        if over { let _ = try t.all.remove(i) } else { i += 1 }
+    }
+}
+
+priv fn Tasks.changed(mut t: Tasks, mut s: Server, i: u64) {
+    t.all[i].task.last_updated_at = stamp(s.wall_ms)
+    s.task_changed(t.all[i].task)
+}
+
+/// Ends a task with its result, such as a [[CallToolResult]]. Tool errors are results too.
+pub fn Tasks.complete<T: std.Json>(mut t: Tasks, mut s: Server, id: str, result: T) {
+    if !t.is_open(id) { return }
+    let .Some(i) = t.position(id) else { return }
+    let raw = with_default(std.json.encode(result), "resultType", "\"complete\"")
+    t.all[i].task.status = .Completed
+    t.all[i].task.input_requests = .None
+    t.all[i].task.result = (try std.json.decode<std.json.Value>(raw)).ok()
+    t.changed(mut s, i)
+}
+
+/// Ends a task with a protocol error.
+pub fn Tasks.fail_with(mut t: Tasks, mut s: Server, id: str, e: jsonrpc.RpcError) {
+    if !t.is_open(id) { return }
+    let .Some(i) = t.position(id) else { return }
+    let body = json_field(encode_error(.Null, e), "error") ?? "{}"
+    t.all[i].task.status = .Failed
+    t.all[i].task.input_requests = .None
+    t.all[i].task.error = (try std.json.decode<std.json.Value>(body)).ok()
+    t.changed(mut s, i)
+}
+
+/// Tells people what a task is doing.
+pub fn Tasks.say(mut t: Tasks, mut s: Server, id: str, message: str) {
+    if !t.is_open(id) { return }
+    let .Some(i) = t.position(id) else { return }
+    t.all[i].task.status_message = .Some(message.clone())
+    t.changed(mut s, i)
+}
+
+/// Asks the client for input. The answers arrive as [[TaskEvent.Answered]] once all are there. No
+/// name may be used twice for one task.
+pub fn Tasks.ask(mut t: Tasks, mut s: Server, id: str, inputs: std.Map<str, InputRequest>) {
+    if !t.is_open(id) { return }
+    let .Some(i) = t.position(id) else { return }
+    t.all[i].task.status = .InputRequired
+    t.all[i].task.input_requests = .Some(inputs.clone())
+    t.all[i].answers = std.Map.new<str, std.json.Value>()
+    t.changed(mut s, i)
+}
+
+/// Answers `tasks/get`, `tasks/update` and `tasks/cancel`.
+pub fn Tasks.serve(mut t: Tasks, mut s: Server, req: Req, call: ServerCall) -> TaskEvent {
+    let id: str = match call {
+        .GetTask(p) => p.task_id.clone()
+        .UpdateTask(p) => p.task_id.clone()
+        .CancelTask(p) => p.task_id.clone()
+        _ => return .NotTask
+    }
+    t.expire(s.wall_ms)
+    let place: Option<u64> = t.position(id)
+    // Whose task it is stays a secret, so both cases look alike.
+    let mine = if place is .Some(i) { t.all[i].owner == req.principal } else { false }
+    let .Some(i) = place else {
+        s.reject(req.key, jsonrpc.RpcError.invalid_params("no such task: $id"))
+        return .Done
+    }
+    if !mine {
+        s.reject(req.key, jsonrpc.RpcError.invalid_params("no such task: $id"))
+        return .Done
+    }
+    match call {
+        .GetTask(_) => {
+            s.reply(req.key, t.all[i].task)
+            .Done
+        }
+        .CancelTask(_) => {
+            s.reply(req.key, EmptyResult {})
+            if !t.is_open(id) { return .Done }
+            t.all[i].task.status = .Cancelled
+            t.all[i].task.input_requests = .None
+            t.changed(mut s, i)
+            .Cancel(move id)
+        }
+        .UpdateTask(p) => {
+            s.reply(req.key, EmptyResult {})
+            let asked: std.Map<str, InputRequest> = t.all[i].task.input_requests ?? std.Map.new<str, InputRequest>()
+            if asked.len() == 0 { return .Done }
+            let left = std.Map.new<str, InputRequest>()
+            for name in asked.keys_view() {
+                if p.input_responses.get_view(name) is .Some(v) { t.all[i].answers.insert(name.clone(), v.to_owned()) }
+                else if asked.get_view(name) is .Some(q) { left.insert(name.clone(), q.to_owned()) }
+            }
+            if left.len() > 0 {
+                t.all[i].task.input_requests = .Some(move left)
+                t.changed(mut s, i)
+                return .Done
+            }
+            t.all[i].task.input_requests = .None
+            t.all[i].task.status = .Working
+            t.changed(mut s, i)
+            .Answered { task: move id, answers: t.all[i].answers.clone() }
+        }
+        _ => .NotTask
+    }
+}

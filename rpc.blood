@@ -1,0 +1,188 @@
+/// JSON-RPC plumbing shared by both sides, without any I/O.
+namespace mcp
+
+/// The revision without sessions: every request carries its version and capabilities.
+pub const LATEST: str = "2026-07-28"
+
+/// Revisions that open with `initialize`, newest first.
+pub fn legacy_versions() -> Vec<str> { ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] }
+
+/// Every revision this library speaks, newest first.
+pub fn supported_versions() -> Vec<str> {
+    let all: Vec<str> = [LATEST.clone()]
+    for v in legacy_versions() { all.push(v.clone()) }
+    move all
+}
+
+pub const META_VERSION: str = "io.modelcontextprotocol/protocolVersion"
+pub const META_CLIENT: str = "io.modelcontextprotocol/clientInfo"
+pub const META_CAPABILITIES: str = "io.modelcontextprotocol/clientCapabilities"
+pub const META_SERVER: str = "io.modelcontextprotocol/serverInfo"
+pub const META_LOG_LEVEL: str = "io.modelcontextprotocol/logLevel"
+pub const META_SUBSCRIPTION: str = "io.modelcontextprotocol/subscriptionId"
+
+pub const HEADER_MISMATCH: i32 = -32020
+pub const MISSING_CAPABILITY: i32 = -32021
+pub const UNSUPPORTED_VERSION: i32 = -32022
+/// Up to 2025-11-25: the client has to visit a URL first.
+pub const URL_ELICITATION_REQUIRED: i32 = -32042
+
+const LIMITS: jsonrpc.Options = jsonrpc.Options { max_payload_bytes: 268_435_456, max_batch_len: 1000 }
+
+/// A request that is ready to send, with the type of its result.
+pub struct Request<R> {
+    pub method: str
+    /// The parameters as JSON.
+    pub params: str
+}
+
+priv fn params_of<T: std.Json>(raw: str) -> T fails { jsonrpc.RpcError } {
+    try { std.json.decode<T>(raw)? } catch {
+        std.json.Bad { field, expected, .. } => {
+            let place: str = if field is .Some(f) { "`$f`" } else { "params" }
+            fail jsonrpc.RpcError.invalid_params("invalid params: $place should be $expected")
+        }
+    }
+}
+
+/// The JSON of a member of an object, or `.None` when it is missing.
+pub fn json_field(json: str, key: str) -> Option<str> {
+    (try {
+        let .Some(v) = std.json.Cursor.new(json).get_field(key)? else { return .None }
+        std.text.from_utf8_slice(v.raw()?)?
+    }).ok()
+}
+
+/// A string member of an object.
+pub fn json_text(json: str, key: str) -> Option<str> {
+    try { std.json.Cursor.new(json).opt_str(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+/// Puts `"key":raw` first in an object that does not have this key yet.
+priv fn with_default(json: str, key: str, raw: str) -> str {
+    if json_field(json, key).is_some() { return json.clone() }
+    let from = (json.find("{") ?? 0) + 1
+    let rest: str = json[from..json.len()]
+    let comma: str = if rest.trim() == "}" { "" } else { "," }
+    "{${std.json.encode(key)}:$raw$comma$rest"
+}
+
+/// Adds a member to the object's `_meta`.
+priv fn with_meta(json: str, key: str, raw: str) -> str {
+    if json_field(json, "_meta") is .Some(meta) {
+        if meta.trim() != "null" {
+            let from = json.find(meta) ?? 0
+            return "${json[0..from]}${with_default(meta, key, raw)}${json[from + meta.len()..json.len()]}"
+        }
+    }
+    with_default(json, "_meta", "{${std.json.encode(key)}:$raw}")
+}
+
+priv fn encode_request(id: jsonrpc.Id, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${std.json.encode(id)},\"method\":${std.json.encode(method)},\"params\":$params}"
+}
+
+priv fn encode_note(method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":${std.json.encode(method)},\"params\":$params}"
+}
+
+priv fn encode_result(id: jsonrpc.Id, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${std.json.encode(id)},\"result\":$result}"
+}
+
+priv fn encode_error(id: jsonrpc.Id, e: jsonrpc.RpcError) -> str {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(id, e, mut out)
+    out.to_str() ?? "{}"
+}
+
+/// Splits a byte stream into lines, wherever it is cut.
+pub struct Lines {
+    priv input: std.bytes.Bytes
+    priv from: u64
+    priv scanned: u64
+}
+
+pub fn Lines.new() -> Lines { Lines { input: std.bytes.Bytes.new(), from: 0, scanned: 0 } }
+
+pub fn Lines.feed(mut l: Lines, bytes: [u8]) {
+    if l.from == l.input.len() {
+        l.input.clear()
+        l.from = 0
+        l.scanned = 0
+    } else if l.from > 65_536 && l.from > l.input.len() / 2 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(l.input.view_of()[l.from..l.input.len()])
+        l.scanned -= l.from
+        l.from = 0
+        l.input = move rest
+    }
+    l.input.push_bytes(bytes)
+}
+
+/// The next complete line that is not blank.
+pub fn Lines.next(mut l: Lines) -> Option<Vec<u8>> {
+    loop {
+        let n = l.input.len()
+        let end = l.scanned
+        while end < n && l.input.view_of()[end] != '\n' { end += 1 }
+        l.scanned = end
+        if end == n { return .None }
+        let from = l.from
+        l.from = end + 1
+        l.scanned = end + 1
+        if std.json.skip_ws(l.input.view_of()[from..end], 0) < end - from { return .Some(l.input.view_of()[from..end].to_vec()) }
+        continue
+    }
+}
+
+/// What one line or HTTP body holds: messages, and errors to answer broken ones with. Only the
+/// 2025-03-26 revision has more than one message in a batch.
+priv struct Parsed {
+    messages: Vec<jsonrpc.Message>
+    /// Who to answer, and what.
+    errors: Vec<(jsonrpc.Id, jsonrpc.RpcError)>
+    batch: bool
+}
+
+priv fn parse(raw: [u8]) -> Parsed {
+    let out = Parsed { messages: Vec.new(), errors: Vec.new(), batch: false }
+    let at = std.json.skip_ws(raw, 0)
+    if at < raw.len() && raw[at] == '[' {
+        out.batch = true
+        let ok = try {
+            let c = std.json.Cursor.new(raw)
+            while c.next_elem()? is .Some(e) { parse_one(e.raw()?, mut out) }
+            c.at_end() || true
+        } catch { std.json.Bad { .. } => false }
+        if !ok || (out.messages.len() == 0 && out.errors.len() == 0) { out.errors.push((jsonrpc.Id.Null, jsonrpc.RpcError.parse_error())) }
+    } else { parse_one(raw, mut out) }
+    move out
+}
+
+priv fn parse_one(raw: [u8], mut out: Parsed) {
+    let r: Result<jsonrpc.Message, jsonrpc.RpcError> = try { .Ok(jsonrpc.parse_message_bytes_with(raw, LIMITS)?) } catch {
+        jsonrpc.Error { kind, message, .. } => .Err(
+            if kind is .ParseError { jsonrpc.RpcError.parse_error() } else { jsonrpc.RpcError.invalid_request_msg(message.clone()) },
+        ),
+    }
+    match move r {
+        .Ok(m) => {
+            if m is .Request(q) && q.id is .Null {
+                out.errors.push((jsonrpc.Id.Null, jsonrpc.RpcError.invalid_request_msg("a request ID must not be null")))
+            } else { out.messages.push(move m) }
+        }
+        .Err(e) => if answer_id(raw) is .Some(id) { out.errors.push((id.clone(), move e)) }
+    }
+}
+
+/// Who to answer about a broken message, or `.None` for a broken response: answering those could
+/// go on forever.
+priv fn answer_id(raw: [u8]) -> Option<jsonrpc.Id> {
+    try {
+        let c = std.json.Cursor.new(raw)
+        if !(c.kind()? is .Object) { return .Some(.Null) }
+        if c.get_field("method")?.is_none() && (c.get_field("result")?.is_some() || c.get_field("error")?.is_some()) { return .None }
+        if c.get_field("id")? is .Some(id) { .Some(id.decode<jsonrpc.Id>()?) } else { .Some(.Null) }
+    } catch { std.json.Bad { .. } => .Some(.Null) }
+}

@@ -1,0 +1,41 @@
+/// The smallest useful server: `echo-server` speaks over stdio, `echo-server 8000` over HTTP.
+namespace mcp.echo
+
+@derive(std.Json)
+struct Echo { text: str }
+
+const SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}"
+
+/// What the server remembers between requests.
+struct State {
+    tools: Vec<mcp.Tool>
+    calls: u64
+}
+
+fn on(mut state: State, move event: mcp.ServerEvent, mut server: mcp.Server) {
+    let .Call { req, call } = event else { return }
+    match call {
+        .ListTools(_) => server.reply(req.key, mcp.ListToolsResult { tools: state.tools.clone() })
+        .CallTool(p) => {
+            state.calls += 1
+            let args: Result<Echo, mcp.BadArguments> = try p.read()
+            match args {
+                .Ok(a) => server.reply(req.key, mcp.text_result("${state.calls}: ${a.text}"))
+                .Err(e) => server.tool_error(req.key, e.why)
+            }
+        }
+        _ => server.reject(req.key, jsonrpc.RpcError.new(-32601, "not supported"))
+    }
+}
+
+pub fn main() fails { std.sys.IoError, std.json.Bad } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let server = mcp.Server.new(mcp.Implementation { name: "echo", version: "1" }, mcp.ServerCapabilities { tools: .Some(mcp.ServerCapabilitiesTools {}) })
+        let state = State { tools: [mcp.new_tool("echo", "Says it again.", SCHEMA)?], calls: 0 }
+        let args = std.os.args()
+        if args.len() == 0 { mcp.serve_stdio(mut server, mut state, on)? } else {
+            let config = mcp.HttpConfig { address: .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: std.num.parse_u16(args[0]) ?? 8000 } }
+            mcp.serve_http(config, mut server, mut state, on)?
+        }
+    }
+}

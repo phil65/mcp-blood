@@ -1,0 +1,161 @@
+/// Runs [[HttpCore]] on real sockets.
+namespace mcp
+
+const LISTENER: u64 = std.u64.MAX
+
+/// Serves over Streamable HTTP until the handler sets `stopping`. Everything happens on the
+/// calling thread, so a handler that has to wait should answer later: see [[Server.wake_after]].
+pub fn serve_http<S>(config: HttpConfig, mut server: Server, mut state: S, on: (mut S, move ServerEvent, mut Server) -> ())
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    serve_http_with(config, mut server, mut state, |_, move _| .Pass(.None), on)?
+}
+
+/// [[serve_http]] with a gate that sees every request first: to check tokens (see
+/// [[HttpRequest.bearer]] and [[unauthorized]]) and to serve other pages, such as the metadata of
+/// a protected resource.
+pub fn serve_http_with<S>(
+    config: HttpConfig, mut server: Server, mut state: S, gate: (mut S, move HttpRequest) -> Gate, on: (mut S, move ServerEvent, mut Server) -> (),
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(config.address, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    let fds = Vec.new_linear<Option<std.os.Fd>>()
+    defer close_all(move fds)
+    let writing: Vec<bool> = Vec.new()
+    let events: Vec<std.sys.PollEvent> = Vec.new()
+    let seed: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { _ => fail std.sys.IoError { kind: .Other { code: std.os.EIO }, path: "random numbers" } }
+    let h = HttpCore.new(config, seed)
+    let input = std.bytes.Bytes.new()
+    let port: u16 = std.sys.Net.local_port(listener)?
+    on(mut state, .Listening(port), mut server)
+    let ending = false
+    loop {
+        let now = std.sys.Clock.now() / 1_000_000
+        let stale = h.tick(now, mut server)
+        for slot in stale { hang_up(slot, mut h, mut server, mut fds, mut poller) }
+        server.wall_ms = std.sys.Clock.wall().ns / 1_000_000
+        let _ = server.tick(now)
+        while server.next_event() is .Some(e) { on(mut state, e.clone(), mut server) }
+        if server.stopping && !ending {
+            ending = true
+            server.end_subscriptions()
+        }
+        h.route(mut server)
+        for slot in 0..fds.len_linear() { flush(slot, mut h, mut server, mut fds, mut writing, mut poller) }
+        if ending && !h.busy() { break }
+        // Requests that came while an earlier one was being answered.
+        let more = false
+        for slot in 0..fds.len_linear() { if h.is_open(slot) { more = serve_one(slot, mut h, mut server, mut state, gate) || more } }
+        let wait: u64 = if more { 0 } else { std.num.min(server.tick(now) ?? 1000, 1000) }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(wait * 1_000_000))?
+        h.set_time(std.sys.Clock.now() / 1_000_000)
+        for e in events {
+            if e.token.raw == LISTENER {
+                if !ending { accept_all(listener, mut h, mut fds, mut writing, mut poller) }
+                continue
+            }
+            let slot = e.token.raw & 0xffff_ffff
+            if slot >= fds.len_linear() || !h.is_open(slot) || h.serial(slot) != e.token.raw >> 32 { continue }
+            if e.readable || e.hangup || e.error {
+                input.clear()
+                let n: Result<u64, std.sys.IoError> = if fds[slot] is .Some(fd) { try std.sys.Net.recv_upto(fd, mut input, 262_144) } else { .Ok(0) }
+                match move n {
+                    .Ok(0) => {
+                        hang_up(slot, mut h, mut server, mut fds, mut poller)
+                        continue
+                    }
+                    .Ok(_) => h.received(slot, input.view_of())
+                    .Err(x) => if !waits(x) {
+                        hang_up(slot, mut h, mut server, mut fds, mut poller)
+                        continue
+                    }
+                }
+            }
+            let _ = serve_one(slot, mut h, mut server, mut state, gate)
+        }
+        continue
+    }
+}
+
+priv fn waits(e: std.sys.IoError) -> bool { e.kind is .WouldBlock || http.errno_of(e) == std.os.EINTR }
+
+/// Handles one request that has arrived on a connection.
+priv fn serve_one<S>(slot: u64, mut h: HttpCore, mut server: Server, mut state: S, gate: (mut S, move HttpRequest) -> Gate) -> bool {
+    let next = h.next_request(slot)
+    let .Some(got) = move next else { return false }
+    let (r, body) = move got
+    if h.screen(slot, r) {
+        match gate(mut state, r.clone()) {
+            .Pass(who) => h.accept(slot, r, body, who, mut server)
+            .Answer(a) => h.answer(slot, a)
+        }
+    }
+    true
+}
+
+priv fn accept_all(listener: std.os.Fd, mut h: HttpCore, mut fds: Vec<Option<std.os.Fd>>, mut writing: Vec<bool>, mut poller: std.sys.Poller)
+    needs { std.sys.Net, std.sys.Poll } {
+    for _ in 0..256 {
+        match (try std.sys.Net.accept_nonblocking(listener)) {
+            .Err(_) => return
+            .Ok(fd) => {
+                if h.open_count() >= h.config.max_connections {
+                    std.sys.Net.close_quiet(move fd)
+                    continue
+                }
+                let slot = h.connected()
+                let token = std.sys.Token { raw: h.serial(slot) << 32 | slot }
+                let ok = (try std.sys.Poll.register_fd(mut poller, fd.borrow(), token, std.sys.Interest.of(.Readable))).is_ok()
+                if slot == fds.len_linear() {
+                    fds.push_linear(.Some(move fd))
+                    writing.push(false)
+                } else {
+                    let old = std.mem.replace<Option<std.os.Fd>>(mut fds[slot], .Some(move fd))
+                    if move old is .Some(x) { std.sys.Net.close_quiet(move x) }
+                    writing[slot] = false
+                }
+                if !ok { h.close_soon(slot) }
+            }
+        }
+    }
+}
+
+/// Writes what a connection has pending, as far as the socket takes it.
+priv fn flush(slot: u64, mut h: HttpCore, mut server: Server, mut fds: Vec<Option<std.os.Fd>>, mut writing: Vec<bool>, mut poller: std.sys.Poller)
+    needs { std.sys.Net, std.sys.Poll } {
+    if !h.is_open(slot) { return }
+    let gone = false
+    let blocked = false
+    if fds[slot] is .Some(fd) {
+        while h.pending(slot).len() > 0 && !blocked && !gone {
+            match (try std.sys.Net.send_vectored2(fd, h.pending(slot), [])) {
+                .Ok(n) => if !h.wrote(slot, n) { gone = true }
+                .Err(e) => if e.kind is .WouldBlock { blocked = true } else if !waits(e) { gone = true }
+            }
+        }
+        if !gone && blocked != writing[slot] {
+            writing[slot] = blocked
+            let interest = std.sys.Interest.of(.Readable)
+            if blocked { interest = interest.with(.Writable) }
+            let _ = try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: h.serial(slot) << 32 | slot }, interest)
+        }
+    }
+    if gone || h.is_finished(slot) { hang_up(slot, mut h, mut server, mut fds, mut poller) }
+}
+
+priv fn hang_up(slot: u64, mut h: HttpCore, mut server: Server, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    h.disconnected(slot, mut server)
+    let old = std.mem.replace<Option<std.os.Fd>>(mut fds[slot], .None)
+    if move old is .Some(fd) {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn close_all(move fds: Vec<Option<std.os.Fd>>) needs { std.sys.Net } {
+    Vec.drain_with<Option<std.os.Fd>>(move fds) { move x => if move x is .Some(fd) { std.sys.Net.close_quiet(move fd) } }
+}

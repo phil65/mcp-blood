@@ -1,0 +1,113 @@
+/// A client that does what each scenario of the official conformance suite asks for.
+namespace mcp.everything.client
+
+struct State {
+    context: str
+    redirect: str
+}
+
+fn env(name: str) -> str needs { std.sys.Env } { std.os.env(name) ?? "" }
+
+fn text(json: str, key: str) -> Option<str> { mcp.json_text(json, key) }
+
+fn value(json: str) -> std.json.Value { std.json.decode<std.json.Value>(json) ?? std.json.object().finish() }
+
+/// Plays the user's browser: the suite's login page sends everyone straight back.
+fn browse(url: str) -> mcp.Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    provide { http.TlsNone, http.DnsLookup } {
+        let r = http.ClientRequest.get(url)
+        let s: Result<http.HttpStream, http.ClientError> = try http.HttpStream.open(r, http.StreamConfig { allow_http: true, allow_private_ips: true })
+        match move s {
+            .Ok(page) => {
+                let to = page.header("Location")
+                http.HttpStream.close(move page)
+                if to is .Some(t) { .Redirected(t.clone()) } else { .Nothing }
+            }
+            .Err(_) => .Nothing
+        }
+    }
+}
+
+fn on(mut _s: State, move e: mcp.ClientEvent) -> mcp.Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    match e {
+        .Authorize { url } => browse(url)
+        .Call(.Elicit(.Form(form))) => {
+            let values = std.Map.new<str, std.json.Value>()
+            if std.json.encode(form.requested_schema).contains("confirmed") { values.insert("confirmed", value("true")) }
+            mcp.accept(form, values)
+        }
+        _ => .Nothing
+    }
+}
+
+fn login(scenario: str, context: str) -> mcp.OAuthConfig {
+    let o = mcp.OAuthConfig {
+        client_name: "everything-blood", redirect_uri: "http://localhost:3000/callback", client_id: text(context, "client_id"), client_secret: text(context, "client_secret"),
+        client_key: text(context, "private_key_pem"), issuer: text(context, "issuer"), metadata_url: .Some("https://conformance-test.local/client-metadata.json"),
+        dpop: scenario.starts_with("auth/dpop"),
+    }
+    if scenario.starts_with("auth/client-credentials") { o.grant = .Client }
+    if text(context, "valid_jwt") is .Some(jwt) { o.grant = .Workload { assertion: jwt.clone() } }
+    if text(context, "idp_id_token") is .Some(id) {
+        o.grant = .Enterprise { token_url: text(context, "idp_token_endpoint") ?? "", client_id: text(context, "idp_client_id") ?? "", client_secret: .None, id_token: id.clone() }
+    }
+    move o
+}
+
+fn run(mut c: mcp.Client, scenario: str, mut s: State)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks, http.Tls, http.HostLookup } fails { mcp.CallError } {
+    c.connect(mut s, on)?
+    let tools = c.list_all_tools(mut s, on)?
+    if scenario == "json-schema-ref-no-deref" || scenario == "request-metadata" { return }
+    // Calls the suite wants, else the first tool, or all if there are more.
+    let calls: Vec<(str, str)> = Vec.new()
+    let wanted = (try std.json.decode<Vec<std.json.Value>>(mcp.json_field(s.context, "toolCalls") ?? "[]")).ok() ?? []
+    for w in wanted {
+        let raw = std.json.encode(w)
+        calls.push((text(raw, "name") ?? "", mcp.json_field(raw, "arguments") ?? "{}"))
+    }
+    if scenario == "json-schema-2020-12-preservation" {
+        for t in tools { if t.name == "json_schema_2020_12_tool" { calls.push(("json_schema_echo", "{\"schema\":${mcp.json_field(std.json.encode(t), "inputSchema") ?? "{}"}}")) } }
+    }
+    if calls.len() == 0 { for t in tools { calls.push((t.name.clone(), if t.name == "add_numbers" { "{\"a\":2,\"b\":3}" } else { "{}" })) } }
+    for (name, arguments) in calls {
+        let r: Result<mcp.ToolOutcome, mcp.CallError> = try c.call_tool(name, value(arguments), mut s, on)
+        // Some scenarios answer with an error on purpose, others end the login that way.
+        if move r is .Err(e) { if e is .Unauthorized { .. } { fail e } else { std.sys.Stdio.eprintln("$name: $e") } }
+    }
+    if scenario == "http-standard-headers" {
+        let resources = c.call(mcp.request_list_resources(mcp.PaginatedRequestParams {}), mut s, on)?
+        for r in resources.resources { let _ = c.call(mcp.request_read_resource(mcp.ReadResourceRequestParams { uri: r.uri.clone() }), mut s, on)? }
+        let prompts = c.call(mcp.request_list_prompts(mcp.PaginatedRequestParams {}), mut s, on)?
+        for p in prompts.prompts { let _ = c.call(mcp.request_get_prompt(mcp.GetPromptRequestParams { name: p.name.clone() }), mut s, on)? }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            std.sys.Stdio.eprintln("usage: everything-client URL")
+            return 2
+        }
+        let scenario = env("MCP_CONFORMANCE_SCENARIO")
+        let context = env("MCP_CONFORMANCE_CONTEXT")
+        if context == "" { context = "{}" }
+        let version = env("MCP_CONFORMANCE_PROTOCOL_VERSION")
+        let era: mcp.Era = if version == "" { .Auto } else if version == mcp.LATEST { .Stateless } else { .Legacy }
+        let caps: mcp.ClientCapabilities = std.json.decode<mcp.ClientCapabilities>("{\"elicitation\":{\"form\":{}}}") ?? mcp.ClientCapabilities {}
+        let config = mcp.ClientConfig { info: mcp.Implementation { name: "everything-blood", version: "0.1.0" }, capabilities: caps, era, timeout_ms: 20_000 }
+        let c = mcp.Client.http(args[args.len() - 1], config)
+        if scenario.starts_with("auth/") { c.oauth = .Some(mcp.OAuth.new(login(scenario, context))) }
+        let s = State { context, redirect: "" }
+        let r: Result<(), mcp.CallError> = try run(mut c, scenario, mut s)
+        mcp.Client.close(move c)
+        match r {
+            .Ok(_) => 0
+            .Err(e) => {
+                std.sys.Stdio.eprintln("$e")
+                1
+            }
+        }
+    }
+}

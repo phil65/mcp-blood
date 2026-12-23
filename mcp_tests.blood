@@ -1,0 +1,149 @@
+namespace mcp
+
+priv fn test_server() -> Server {
+    let s = Server.new(Implementation { name: "t", version: "1" }, ServerCapabilities { tools: .Some(ServerCapabilitiesTools {}) })
+    move s
+}
+
+/// What came out on stdout.
+priv fn said(mut c: StdioCore, mut s: Server) -> str {
+    c.route(mut s)
+    let out: str = c.output.to_str() ?? ""
+    c.output.clear()
+    out
+}
+
+priv const HELLO: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"c\",\"version\":\"1\"}}}\n"
+priv const META: str = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{},\"io.modelcontextprotocol/clientInfo\":{\"name\":\"c\",\"version\":\"1\"}}"
+
+test "both eras reach the handler alike" {
+    let s = test_server()
+    let c = StdioCore.new()
+    c.received("$HELLO", mut s)
+    assert said(mut c, mut s).contains("\"protocolVersion\":\"2025-06-18\"")
+    c.received("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"x\"}}\n", mut s)
+    let seen: Vec<str> = Vec.new()
+    while s.next_event() is .Some(e) {
+        if e is .Call { req, call: .CallTool(p) } {
+            seen.push("${req.version} ${p.name}")
+            s.reply(req.key, text_result("done"))
+        }
+    }
+    assert std.text.join(seen, ", ") == "2025-06-18 x"
+    assert said(mut c, mut s).contains("\"text\":\"done\"")
+
+    let s2 = test_server()
+    let c2 = StdioCore.new()
+    c2.received("{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"tools/call\",\"params\":{\"name\":\"y\",$META}}\n", mut s2)
+    let event: Option<ServerEvent> = s2.next_event()
+    assert event is .Some(.Call { req, call: .CallTool(p) }) && req.version == LATEST && p.name == "y"
+}
+
+test "broken input is answered" {
+    let s = test_server()
+    let c = StdioCore.new()
+    c.received("nope\n", mut s)
+    assert said(mut c, mut s).contains("-32700")
+    c.received("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"no/such\",\"params\":{$META}}\n", mut s)
+    assert said(mut c, mut s).contains("-32601")
+}
+
+test "header text survives" {
+    for t in ["plain", " padded ", "é", "", "a\nb", "=?base64?x?="] {
+        let h = header_text(t)
+        for b in std.bytes.of_str(h) { assert b >= 0x20 && b < 0x7f }
+        assert header_value(h) is .Some(back) && back == t
+    }
+    assert header_value("=?base64?***?=").is_none()
+}
+
+test "a tool's header annotations" {
+    let good: Tool = std.json.decode<Tool>("{\"name\":\"t\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"b\":{\"type\":\"integer\",\"x-mcp-header\":\"B\"}}}}}}")?
+    let found = param_headers(good)?
+    assert found.len() == 1 && found[0].name == "B" && std.text.join(found[0].path, ".") == "a.b"
+    assert param_text("{\"a\":{\"b\":7}}", found[0].path) is .Some(v) && v == "7"
+    assert param_text("{\"a\":{}}", found[0].path).is_none()
+    for bad in ["{\"type\":\"object\",\"x-mcp-header\":\"X\"}", "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"number\",\"x-mcp-header\":\"X\"}}}", "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"x-mcp-header\":\"X\"}}}}", "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"x-mcp-header\":\"X Y\"}}}"] {
+        let t: Tool = std.json.decode<Tool>("{\"name\":\"t\",\"inputSchema\":$bad}")?
+        assert (try param_headers(t)).is_err()
+    }
+}
+
+test "events may arrive cut anywhere" (seed: u64) {
+    let raw = std.bytes.of_str(": hi\r\nid: 1\r\nretry: 50\r\ndata:\r\n\r\nevent: message\ndata: é\ndata:  two\n\nid: 2\rdata: last\r\r\n")
+    let r = SseReader.new()
+    let got: Vec<str> = Vec.new()
+    let step = seed % 9 + 1
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = std.num.min(at + step, raw.len())
+        assert r.feed(raw.view_of()[at..end])
+        while r.next() is .Some(m) { got.push("${m.event}|${m.data}") }
+        at = end
+    }
+    assert std.text.join(got, ";") == "message|é\n two;|last"
+    assert r.last_id == "2" && r.retry_ms is .Some(50)
+}
+
+priv fn body_of(raw: str, step: u64) -> str needs { std.sys.Net } {
+    provide { http.TlsNone } {
+        let p = new_pipe(-1, .None, .None)
+        let b = std.bytes.of_str(raw)
+        let at: u64 = 0
+        let bad = false
+        while at < b.len() && !bad {
+            let end = std.num.min(at + step, b.len())
+            p.input.push_bytes(b.view_of()[at..end])
+            bad = (try decode(mut p)).is_err()
+            at = end
+        }
+        let text: str = p.body.to_str() ?? "?"
+        let seen = if bad { "bad" } else { "${pipe_status(p)} ${p.done} ${pipe_header(p, "x-a") ?? "-"} $text" }
+        close_pipe(move p)
+        seen
+    }
+}
+
+test "HTTP answers may arrive cut anywhere" (seed: u64) {
+    provide { std.sys.Host } {
+        let step = seed % 11 + 1
+        assert body_of("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nX-A:  b \r\nContent-Length: 5\r\n\r\nhello", step) == "200 true b hello"
+        assert body_of("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nhel\r\n2;x=y\r\nlo\r\n0\r\n\r\n", step) == "200 true - hello"
+        assert body_of("HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n", step) == "202 true - "
+        assert body_of("HTTP/1.0 200 OK\r\n\r\nhello", step) == "200 false - hello"
+        assert body_of("SMTP ready\r\n\r\n", step) == "bad"
+    }
+}
+
+test "challenges" {
+    let h = "Basic realm=\"a, scope=b\", Bearer error=\"insufficient_scope\", scope=\"x \\\"y\\\"\", resource_metadata=https://a/b"
+    assert challenge_param(h, "scope") is .Some(s) && s == "x \"y\""
+    assert challenge_param(h, "error") is .Some(e) && e == "insufficient_scope"
+    assert challenge_param(h, "resource_metadata") is .Some(m) && m == "https://a/b"
+    assert challenge_param(h, "nonce").is_none()
+    for odd in ["", "=", "\"", "Bearer", "Bearer scope=\"open", "a=\\"] { let _ = challenge_param(odd, "scope") }
+}
+
+test "where secrets may go" {
+    assert (try safe("https://a.example/t", false)).is_ok()
+    assert (try safe("http://a.example/t", false)).is_err()
+    assert (try safe("file:///etc/passwd", true)).is_err()
+    assert is_local("http://localhost:80/x") && is_local("http://127.0.0.1/x") && is_local("http://[::1]:9/x")
+    assert !is_local("http://localhost.evil.example/") && !is_local("http://evil.example/?u=://localhost:") && !is_local("http://localhost:1@evil.example/")
+}
+
+test "a DER signature becomes 64 bytes" {
+    // r has a leading zero, s is short.
+    let der: Vec<u8> = [0x30, 0x26, 0x02, 0x21, 0x00]
+    for _ in 0..32 { der.push(0x80) }
+    der.push(0x02)
+    der.push(0x01)
+    der.push(0x07)
+    let raw = raw_signature(der)
+    assert raw.len() == 64 && raw[0] == 0x80 && raw[31] == 0x80 && raw[32] == 0 && raw[63] == 7
+}
+
+test "no padding in tokens" {
+    let one: [u8] = "a"
+    assert b64(one) == "YQ"
+}
