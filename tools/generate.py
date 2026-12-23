@@ -1,5 +1,5 @@
 """Generate `schema.blood` (types and codecs), `methods.blood` (the methods of each side) and
-`roundtrip.blood` (codec check) from the MCP schemas.
+`examples/roundtrip.blood` (codec check) from the MCP schemas.
 
     python3 -I tools/generate.py [--check]
 
@@ -485,7 +485,7 @@ def roundtrip() -> str:
 
 
 def main() -> int:
-    files = {"schema.blood": schema(), "methods.blood": methods(), "roundtrip.blood": roundtrip()}
+    files = {"schema.blood": schema(), "methods.blood": methods(), "examples/roundtrip.blood": roundtrip()}
     stale = [n for n, text in files.items() if not (ROOT / n).exists() or (ROOT / n).read_text() != text]
     if "--check" in sys.argv:
         print("stale: " + ", ".join(stale) if stale else "up to date")

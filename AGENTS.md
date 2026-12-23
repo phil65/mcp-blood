@@ -4,7 +4,7 @@ MCP servers and clients in Blood. `blood guide` prints the language guide.
 
 | File | Holds |
 |---|---|
-| `schema.blood`, `methods.blood`, `roundtrip.blood` | **generated** by `tools/generate.py`; never edit |
+| `schema.blood`, `methods.blood`, `examples/roundtrip.blood` | **generated** by `tools/generate.py`; never edit |
 | `wire.blood`, `rpc.blood` | helpers of the generated codecs; JSON-RPC messages and line framing |
 | `server.blood` | the server's rules for both eras (sessions / stateless), without I/O |
 | `http_server.blood`, `headers.blood` | the HTTP side of it, still without I/O; `Mcp-*` headers |

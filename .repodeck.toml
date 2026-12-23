@@ -47,8 +47,8 @@ type = "github-release"
 repo = "anomalyco/blood"
 prefix = "v"
 include_prereleases = true
-pin_regex = { file = "package.blood", pattern = 'toolchain: "([^"]+)"' }
-code = ["package.blood", "package.lock"]
+pin_regex = { file = "workspace.blood", pattern = 'toolchain: "([^"]+)"' }
+code = ["workspace.blood", "package.lock"]
 playbook = "AGENTS.md"
 
 [[tasks]]

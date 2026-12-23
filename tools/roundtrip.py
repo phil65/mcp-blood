@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SOURCE = (ROOT / "roundtrip.blood").read_text()
+SOURCE = (ROOT / "examples/roundtrip.blood").read_text()
 TEXT = ["", "x", "héllo", 'quote " \\ \n', "日本", "a" * 40, "\u2028🙂"]
 
 

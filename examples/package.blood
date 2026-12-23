@@ -1,0 +1,12 @@
+/// The programs of this repository. They are a package of their own because a dependency may not
+/// contain a `main`: Blood refuses the whole library then.
+Package {
+    name: "mcp.examples"
+    deps: [
+        Dep { name: "mcp", source: .Path { path: ".." }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

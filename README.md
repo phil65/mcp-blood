@@ -6,6 +6,21 @@ servers and clients, over stdio and HTTP, for every revision from 2024-11-05 to 
 
 An experiment, written against Blood 0.0.19, which still changes with every release.
 
+## Install
+
+In your `package.blood`, with the grants that Blood wants for what the library itself uses:
+
+```blood
+deps: [Dep { name: "mcp", source: .Git { url: "https://github.com/phil65/mcp-blood", branch: "main" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }]
+grants: [
+    Grant { via: ["mcp", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Grant { via: ["mcp", "http.tls"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Grant { via: ["mcp", "http", "schedule"], caps: [.Clock] }
+    Grant { via: ["mcp", "http", "tls.io"], caps: [.Fs, .Net] }
+    Grant { via: ["mcp", "tls"], caps: [.Fs] }
+]
+```
+
 ## A server
 
 Your handler gets typed events and answers them, at once or later. The same handler serves stdio and HTTP, and
