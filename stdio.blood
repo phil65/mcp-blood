@@ -55,29 +55,31 @@ pub fn StdioCore.route(mut c: StdioCore, mut s: Server) {
             for i in 0..c.batches.len() {
                 if !c.batches[i].0.contains(key) { continue }
                 held = true
-                c.batches[i].1.push(o.text.clone())
+                if !o.dropped { c.batches[i].1.push(o.text.clone()) }
                 let left: Vec<u64> = Vec.new()
                 for k in c.batches[i].0 { if k != key { left.push(k) } }
                 if left.len() == 0 {
-                    c.line("[${std.text.join(c.batches[i].1, ",")}]")
+                    if c.batches[i].1.len() > 0 { c.line("[${std.text.join(c.batches[i].1, ",")}]") }
                     let _ = try c.batches.remove(i)
                 } else { c.batches[i].0 = move left }
                 break
             }
         }
-        if !held { c.line(o.text) }
+        if !held && !o.dropped { c.line(o.text) }
     }
 }
 
 /// Serves on stdin and stdout until the client closes stdin or the handler sets `stopping`. All
 /// of it happens on the calling thread; a second one only waits for input.
 pub fn serve_stdio<S>(mut server: Server, mut state: S, on: (mut S, move ServerEvent, mut Server) -> ())
-    needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let input: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(64)
     defer std.sync.Channel.release(move input)
     scope {
         let reader = fork { read_stdin(input) }
         defer std.tasks.Task.join(move reader)
+        // Before that, also when writing fails: it ends the reader.
+        defer std.sync.Channel.close(input)
         let c = StdioCore.new()
         let open = true
         while open {
@@ -103,7 +105,6 @@ pub fn serve_stdio<S>(mut server: Server, mut state: S, on: (mut S, move ServerE
                 .Err(_) => open = false
             }
         }
-        std.sync.Channel.close(input)
     }
 }
 
@@ -113,10 +114,13 @@ priv fn StdioCore.flush(mut c: StdioCore) needs { std.sys.Stdio } fails { std.sy
     c.output.clear()
 }
 
-priv fn read_stdin(out: std.sync.Channel<Vec<u8>>) needs { std.sys.Stdio } {
+/// Sends on what arrives, until the input or the server ends.
+priv fn read_stdin(out: std.sync.Channel<Vec<u8>>) needs { std.sys.Stdio, std.sys.Poll } {
     defer std.sync.Channel.close(out)
     let chunk = std.bytes.Bytes.new()
     loop {
+        // Looks up now and then, because nothing else ends a read. Files are always ready.
+        while !wait_any([0], 500) { if std.sync.Channel.is_closed(out) { return } }
         chunk.clear()
         let n: u64 = std.sys.Stdio.read_in(mut chunk) ?? 0
         if n == 0 { return }

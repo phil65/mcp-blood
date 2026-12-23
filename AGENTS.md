@@ -26,6 +26,9 @@ MCP servers and clients in Blood. `blood guide` prints the language guide.
 - Linear fields (`child`, `standing`, `cancel`): `let held = move c.field`, then put something back on every path.
 - A `Client` cannot go to another task (its TLS stream cannot); `share` gives a value that can.
 - `http.Tls` cannot be captured by a closure or a task: `provide` it inside.
+- Cutting a `str` inside a character and integer overflow end the program. For text from outside, look at bytes
+  (`let b: [u8] = s`) or cut at what `find` gave, and cap numbers.
+- Request IDs are unique only within a session, never across clients.
 - `base64_str(.., .Url)` pads with `=`; tokens and PKCE need `b64`.
 
 `.repodeck.toml` lists the upstream sources to watch, with their pins, for

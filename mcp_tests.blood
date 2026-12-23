@@ -125,9 +125,13 @@ test "challenges" {
 }
 
 test "where secrets may go" {
-    assert (try safe("https://a.example/t", false)).is_ok()
-    assert (try safe("http://a.example/t", false)).is_err()
-    assert (try safe("file:///etc/passwd", true)).is_err()
+    let away = Reach { any: false, here: false }
+    let here = Reach { any: false, here: true }
+    let any = Reach { any: true, here: false }
+    assert (try safe("https://a.example/t", away)).is_ok()
+    assert (try safe("http://a.example/t", away)).is_err() && (try safe("http://a.example/t", here)).is_err() && (try safe("http://a.example/t", any)).is_ok()
+    assert (try safe("http://127.0.0.1:1/t", away)).is_err() && (try safe("http://127.0.0.1:1/t", here)).is_ok()
+    assert (try safe("file:///etc/passwd", any)).is_err() && (try safe("javascript:1", any)).is_err()
     assert is_local("http://localhost:80/x") && is_local("http://127.0.0.1/x") && is_local("http://[::1]:9/x")
     assert !is_local("http://localhost.evil.example/") && !is_local("http://evil.example/?u=://localhost:") && !is_local("http://localhost:1@evil.example/")
 }
@@ -146,4 +150,168 @@ test "a DER signature becomes 64 bytes" {
 test "no padding in tokens" {
     let one: [u8] = "a"
     assert b64(one) == "YQ"
+}
+
+test "_meta is found by its key, not by its text" {
+    assert with_meta("{\"arguments\":{},\"t\":\"{}\",\"_meta\":{}}", "k", "1") == "{\"_meta\":{\"k\":1},\"arguments\":{},\"t\":\"{}\"}"
+    assert with_meta("{\"_meta\":null}", "k", "1") == "{\"_meta\":{\"k\":1}}"
+    assert with_meta("{\"_meta\":{\"k\":2,\"a\":3}}", "k", "1") == "{\"_meta\":{\"k\":2,\"a\":3}}"
+    assert with_meta("{}", "k", "1") == "{\"_meta\":{\"k\":1}}"
+}
+
+test "a broken batch does nothing" {
+    let one = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+    assert parse("[$one, $one] \n").messages.len() == 2
+    for bad in ["[$one, INVALID", "[$one] x", "[]"] {
+        let p = parse(bad)
+        assert p.messages.len() == 0 && p.errors.len() == 1
+    }
+    let many = parse("[${std.text.join(Vec.filled(1001, "0"), ",")}]")
+    assert many.messages.len() == 0 && many.errors.len() == 1
+}
+
+test "characters of several bytes are no trouble" {
+    let r = SseReader.new()
+    assert r.feed("data:é\nretry: 18446744073709551615\n\n")
+    assert r.next() is .Some(m) && m.data == "é"
+    assert r.retry_ms is .Some(ms) && ms == RETRY_MAX
+    assert cut_slash("/é/") == "/é" && cut_slash("é") == "é"
+    let odd = HttpRequest { method: "GET", path: "/", query: "", headers: [("Authorization", "Bearé x")] }
+    assert odd.bearer().is_none()
+    let good = HttpRequest { method: "GET", path: "/", query: "", headers: [("authorization", "bearer  x")] }
+    assert good.bearer() is .Some(t) && t == "x"
+}
+
+// --- The HTTP server, without a network ---------------------------------------------------------
+
+/// Sends a request on a connection and gives what comes back.
+priv fn over(mut h: HttpCore, mut s: Server, slot: u64, raw: str, who: Option<str>) -> str {
+    let _ = h.received(slot, raw)
+    while h.next_request(slot) is .Some(got) { if h.screen(slot, got.0) { h.accept(slot, got.0, got.1, who, mut s) } }
+    h.route(mut s)
+    out_of(mut h, slot)
+}
+
+priv fn out_of(mut h: HttpCore, slot: u64) -> str {
+    let text: str = std.text.from_utf8_lossy(h.pending(slot))
+    let _ = h.wrote(slot, h.pending(slot).len())
+    text
+}
+
+priv fn posted(body: str, headers: str = "") -> str {
+    "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n${headers}Content-Length: ${body.len()}\r\n\r\n$body"
+}
+
+priv fn opened(mut h: HttpCore, mut s: Server, slot: u64, version: str) -> str {
+    let r = over(mut h, mut s, slot, posted(HELLO.trim().replace("2025-06-18", version)), .None)
+    let at = r.find("Mcp-Session-Id: ") ?? 0
+    cut(r[at + 16..r.len()].clone(), "\r\n")
+}
+
+priv fn versioned(id: u64, method: str, more: str) -> str {
+    posted("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":{$more$META}}", "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: $method\r\nMcp-Name: x\r\n")
+}
+
+test "nobody cancels the requests of others" {
+    let s = test_server()
+    let h = HttpCore.new(HttpConfig {}, "seed")
+    let a = h.connected()
+    let b = h.connected()
+    assert over(mut h, mut s, a, versioned(1, "tools/call", "\"name\":\"x\","), .Some("alice")) == ""
+    let r = over(mut h, mut s, b, posted("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}"), .Some("bob"))
+    assert r.starts_with("HTTP/1.1 202")
+    assert s.next_event() is .Some(.Call { req, .. }) && s.is_open(req.key)
+}
+
+test "a cancelled request ends its response" {
+    let s = test_server()
+    let h = HttpCore.new(HttpConfig {}, "seed")
+    let a = h.connected()
+    let b = h.connected()
+    let session = opened(mut h, mut s, b, "2025-06-18")
+    let head = "Mcp-Session-Id: $session\r\n"
+    let _ = over(mut h, mut s, a, posted("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"x\"}}", head), .None)
+    assert h.busy()
+    let _ = over(mut h, mut s, b, posted("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":5}}", head), .None)
+    assert out_of(mut h, a).ends_with("0\r\n\r\n")
+    assert !h.busy()
+}
+
+test "what was said before the stream opened arrives, however much" {
+    for version in ["2025-06-18", "2025-11-25"] {
+        for n in [1u64, 1500u64] {
+            let s = Server.new(Implementation { name: "t", version: "1" }, ServerCapabilities { tools: .Some(ServerCapabilitiesTools { list_changed: .Some(true) }) })
+            let h = HttpCore.new(HttpConfig {}, "seed")
+            let a = h.connected()
+            let session = opened(mut h, mut s, a, version)
+            for _ in 0..n {
+                s.tools_changed()
+                h.route(mut s)
+            }
+            let r = over(mut h, mut s, a, "GET /mcp HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\nMcp-Session-Id: $session\r\n\r\n", .None)
+            assert r.split("tools/list_changed").len() == std.num.min(n, LOG) + 1
+            let c = h.connected()
+            let odd = over(mut h, mut s, c, "GET /mcp HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\nMcp-Session-Id: $session\r\nLast-Event-ID: 3-18446744073709551615\r\n\r\n", .None)
+            assert odd.starts_with("HTTP/1.1 ")
+        }
+    }
+}
+
+test "a chunked body may arrive cut anywhere" (seed: u64) {
+    let s = test_server()
+    let h = HttpCore.new(HttpConfig {}, "seed")
+    let a = h.connected()
+    let body = HELLO.trim()
+    let raw = std.bytes.of_str("POST /mcp HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n${body[0..5]}\r\n${std.text.fmt_hex_u64(body.len() - 5, 1)}\r\n${body[5..body.len()]}\r\n0\r\n\r\n")
+    let step = seed % 40 + 1
+    let at: u64 = 0
+    let out = ""
+    while at < raw.len() {
+        let end = std.num.min(at + step, raw.len())
+        out.push(over(mut h, mut s, a, std.text.from_utf8_lossy(raw.view_of()[at..end]), .None))
+        at = end
+    }
+    assert out.split("100 Continue").len() == 2 && out.contains("serverInfo")
+}
+
+test "a client that sends without end is cut off" {
+    let s = test_server()
+    let h = HttpCore.new(HttpConfig {}, "seed")
+    let a = h.connected()
+    let session = opened(mut h, mut s, a, "2025-06-18")
+    let _ = over(mut h, mut s, a, "GET /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: $session\r\n\r\n", .None)
+    let junk: Vec<u8> = Vec.filled(262_144, 0)
+    let n: u64 = 0
+    while n < 10 && h.received(a, junk) { n += 1 }
+    assert n == 4
+}
+
+test "an old stream belongs to who opened it" {
+    let s = test_server()
+    let h = HttpCore.new(HttpConfig { sse_path: .Some("/sse") }, "seed")
+    let a = h.connected()
+    let b = h.connected()
+    let r = over(mut h, mut s, a, "GET /sse HTTP/1.1\r\nHost: localhost\r\n\r\n", .Some("bob"))
+    let at = r.find("/sse/message") ?? 0
+    let to = cut(r[at..r.len()].clone(), "\n")
+    let post = posted(HELLO.trim()).replace("POST /mcp", "POST $to")
+    assert over(mut h, mut s, b, post, .Some("alice")).starts_with("HTTP/1.1 404")
+    assert over(mut h, mut s, b, post, .Some("bob")).starts_with("HTTP/1.1 202") && out_of(mut h, a).contains("serverInfo")
+}
+
+test "tasks are told only to their owner" {
+    let s = Server.new(Implementation { name: "t", version: "1" }, ServerCapabilities { extensions: .Some(std.json.decode<std.Map<str, std.json.Value>>("{\"$TASKS_EXTENSION\":{}}")?) })
+    let h = HttpCore.new(HttpConfig {}, "seed")
+    let a = h.connected()
+    let b = h.connected()
+    let able = META.replace("clientCapabilities\":{}", "clientCapabilities\":{\"extensions\":{\"$TASKS_EXTENSION\":{}}}")
+    let ask = versioned(1, "subscriptions/listen", "\"notifications\":{\"taskIds\":[\"T\"]},").replace(META, able).replace("Mcp-Name: x\r\n", "")
+    // The length changed with the capabilities.
+    let body = ask[(ask.find("\r\n\r\n") ?? 0) + 4..ask.len()]
+    let whole = posted(body, "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: subscriptions/listen\r\n")
+    assert over(mut h, mut s, a, whole, .Some("alice")).contains("acknowledged")
+    assert over(mut h, mut s, b, whole, .Some("bob")).contains("acknowledged")
+    s.task_changed(DetailedTask { task_id: "T", status: .Completed, created_at: "", last_updated_at: "", ttl_ms: .None }, .Some("alice"))
+    h.route(mut s)
+    assert out_of(mut h, a).contains("notifications/tasks") && out_of(mut h, b) == ""
 }

@@ -92,7 +92,7 @@ pub fn Tasks.expire(mut t: Tasks, now_ms: i64) {
 
 priv fn Tasks.changed(mut t: Tasks, mut s: Server, i: u64) {
     t.all[i].task.last_updated_at = stamp(s.wall_ms)
-    s.task_changed(t.all[i].task)
+    s.task_changed(t.all[i].task, t.all[i].owner)
 }
 
 /// Ends a task with its result, such as a [[CallToolResult]]. Tool errors are results too.

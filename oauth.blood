@@ -33,14 +33,15 @@ pub struct OAuthConfig {
     pub client_secret: Option<str> = .None
     /// The private key of a registered client, as PEM: P-256 or RSA.
     pub client_key: Option<str> = .None
-    /// Which authorization server knows `client_id`. It is never sent to another one.
+    /// Which authorization server knows `client_id`. Nothing goes to another one. Without this, the
+    /// MCP server says where to log in, so set it when there is a secret, a key or an assertion.
     pub issuer: Option<str> = .None
     /// More scopes than the server asks for.
     pub scopes: Vec<str> = []
     /// Binds tokens to a key of this client, so that a stolen one is useless.
     pub dpop: bool = false
     /// Allows authorization servers without TLS, and ones in private networks. Those on this
-    /// computer always are allowed.
+    /// computer are allowed anyway if the MCP server is on it too.
     pub allow_insecure: bool = false
 }
 
@@ -99,6 +100,15 @@ priv struct Place {
     known: bool
 }
 
+/// Which addresses besides `https` ones on the internet may see secrets.
+@derive(Copy)
+priv struct Reach {
+    /// All of them.
+    any: bool
+    /// Those on this computer.
+    here: bool
+}
+
 /// The headers that show a token to the server at `url`.
 priv fn token_headers(mut c: Client, verb: http.Method, url: str) -> Vec<(str, str)> needs { std.sys.Clock, std.sys.Random } {
     let out: Vec<(str, str)> = Vec.new()
@@ -119,22 +129,24 @@ priv fn verb_name(verb: http.Method) -> str {
     }
 }
 
-/// Remembers a nonce the server wants from now on.
-priv fn set_nonce(mut c: Client, nonce: str) {
-    let .Some(o) = c.oauth else { return }
+/// Remembers a nonce the server wants from now on. Gives `true` if that is news for a token it had.
+priv fn set_nonce(mut c: Client, nonce: str) -> bool {
+    let .Some(o) = c.oauth else { return false }
     let next = o.clone()
+    let news = next.nonce != .Some(nonce.clone()) && next.tokens.is_some()
     next.nonce = .Some(nonce.clone())
     c.oauth = .Some(move next)
+    news
 }
 
 /// Reacts to a 401 or 403: afterwards there is another token, or this fails.
-priv fn authorize<S>(mut c: Client, status: u16, challenge: str, nonce: Option<str>, first: bool, mut state: S, on: (mut S, move ClientEvent) -> Reply)
+priv fn authorize<S>(mut c: Client, status: u16, challenge: str, first: bool, mut state: S, on: (mut S, move ClientEvent) -> Reply)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Tls, http.HostLookup } fails { CallError } {
     let .Some(held) = c.oauth else { fail CallError.Unauthorized { why: challenge.clone() } }
     let o = held.clone()
     let url = c.url.clone()
     let legacy = !(c.config.era is .Stateless)
-    let r: Result<(), CallError> = try log_in(mut o, url, legacy, status, challenge, nonce, first, mut state, on)
+    let r: Result<(), CallError> = try log_in(mut o, url, legacy, status, challenge, first, mut state, on)
     // Registrations stay valid when the login fails.
     c.oauth = .Some(move o)
     if move r is .Err(e) { fail e }
@@ -142,14 +154,10 @@ priv fn authorize<S>(mut c: Client, status: u16, challenge: str, nonce: Option<s
 
 priv fn denied(why: str) -> CallError { .Unauthorized { why: why.clone() } }
 
-priv fn log_in<S>(mut o: OAuth, url: str, legacy: bool, status: u16, challenge: str, nonce: Option<str>, first: bool, mut state: S, on: (mut S, move ClientEvent) -> Reply)
+priv fn log_in<S>(mut o: OAuth, url: str, legacy: bool, status: u16, challenge: str, first: bool, mut state: S, on: (mut S, move ClientEvent) -> Reply)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Tls, http.HostLookup } fails { CallError } {
-    if nonce is .Some(n) {
-        let stale = challenge.contains("use_dpop_nonce") && o.nonce != .Some(n.clone())
-        o.nonce = .Some(n.clone())
-        if stale && o.tokens.is_some() { return }
-    }
-    let local = is_local(url) || o.config.allow_insecure
+    let local = Reach { any: o.config.allow_insecure, here: is_local(url) }
+    if o.config.dpop && o.dpop_key.len() != 32 { o.dpop_key = new_key()? }
     let place = find_place(o, url, legacy, challenge, local)?
 
     let had: Vec<str> = if o.tokens is .Some(t) { t.scopes.clone() } else { Vec.new() }
@@ -179,7 +187,6 @@ priv fn log_in<S>(mut o: OAuth, url: str, legacy: bool, status: u16, challenge: 
         }
     }
     o.tokens = .None
-    if o.config.dpop && o.dpop_key.len() != 32 { o.dpop_key = new_key()? }
 
     let form: Vec<(str, str)> = Vec.new()
     let used: Option<str> = .None
@@ -189,7 +196,7 @@ priv fn log_in<S>(mut o: OAuth, url: str, legacy: bool, status: u16, challenge: 
     let who = client_for(mut o, place, wanted, local)?
     match grant {
         .User => {
-            let (code, verifier) = ask_user(o, place, who, wanted, mut state, on)?
+            let (code, verifier) = ask_user(o, place, who, wanted, local, mut state, on)?
             form.push(("grant_type", "authorization_code"))
             form.push(("code", code))
             form.push(("redirect_uri", o.config.redirect_uri.clone()))
@@ -276,9 +283,11 @@ priv fn is_local(url: str) -> bool {
     false
 }
 
+priv fn allows(local: Reach, url: str) -> bool { local.any || (local.here && is_local(url)) }
+
 /// Refuses addresses that would show secrets to the network.
-priv fn safe(url: str, local: bool) -> str fails { CallError } {
-    if url.starts_with("https://") || (local && url.starts_with("http://")) { return url.clone() }
+priv fn safe(url: str, local: Reach) -> str fails { CallError } {
+    if url.starts_with("https://") || (url.starts_with("http://") && allows(local, url)) { return url.clone() }
     fail denied("not a safe address for logging in: $url")
 }
 
@@ -288,7 +297,7 @@ priv struct Answer {
     nonce: Option<str>
 }
 
-priv fn fetch(verb: http.Method, url: str, headers: [(str, str)], body: Option<str>, local: bool) -> Answer
+priv fn fetch(verb: http.Method, url: str, headers: [(str, str)], body: Option<str>, local: Reach) -> Answer
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { CallError } {
     let to = safe(url, local)?
     let r: http.ClientRequest = try {
@@ -299,7 +308,7 @@ priv fn fetch(verb: http.Method, url: str, headers: [(str, str)], body: Option<s
         move q
     } catch { e => fail denied("invalid header: $e") }
     // Redirects are not followed: a secret must not go anywhere else.
-    let config = http.StreamConfig { allow_http: local, allow_private_ips: local, max_body_bytes: .Some(4_194_304) }
+    let config = http.StreamConfig { allow_http: allows(local, to), allow_private_ips: allows(local, to), max_body_bytes: .Some(4_194_304) }
     let s: http.HttpStream = try { http.HttpStream.open(r, config)? } catch { e => fail network(e) }
     let status = s.status()
     let nonce: Option<str> = s.header("DPoP-Nonce")
@@ -312,7 +321,7 @@ priv fn fetch(verb: http.Method, url: str, headers: [(str, str)], body: Option<s
 }
 
 /// A metadata document, or `.None` when there is none at this address.
-priv fn document(url: str, local: bool) -> Option<str>
+priv fn document(url: str, local: Reach) -> Option<str>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { CallError } {
     let a = fetch(.Get, url, [("MCP-Protocol-Version", LATEST)], .None, local)?
     if a.status >= 500 { fail CallError.Http { status: a.status, body: a.body.clone() } }
@@ -333,7 +342,7 @@ priv fn split_url(url: str) -> (str, str) fails { CallError } {
     (origin, cut_slash(path))
 }
 
-priv fn find_place(o: OAuth, url: str, legacy: bool, challenge: str, local: bool) -> Place
+priv fn find_place(o: OAuth, url: str, legacy: bool, challenge: str, local: Reach) -> Place
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { CallError } {
     let (origin, path) = split_url(url)?
     let found: Option<str> = .None
@@ -344,6 +353,7 @@ priv fn find_place(o: OAuth, url: str, legacy: bool, challenge: str, local: bool
     let .Some(doc) = found else {
         // Servers of 2025-03-26 are their own authorization server.
         if !legacy { fail denied("the server does not say where to log in") }
+        if o.config.issuer is .Some(ours) { if cut_slash(ours) != origin { fail denied("the server does not say that it uses $ours, with which this client is registered") } }
         let meta = document("$origin/.well-known/oauth-authorization-server", local)?
         let resource: str = cut(url, "#")
         return if meta is .Some(m) {
@@ -398,7 +408,7 @@ priv fn place_from(meta: str, issuer: str, resource: str, scopes: Vec<str>) -> P
 // --- Being known there --------------------------------------------------------------------------
 
 /// Who the client is at this authorization server. Registers it if it has to.
-priv fn client_for(mut o: OAuth, place: Place, scopes: Vec<str>, local: bool) -> Registration
+priv fn client_for(mut o: OAuth, place: Place, scopes: Vec<str>, local: Reach) -> Registration
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { CallError } {
     if o.config.client_id is .Some(id) {
         return Registration { issuer: place.issuer.clone(), client_id: id.clone(), client_secret: o.config.client_secret.clone() }
@@ -449,14 +459,15 @@ priv fn random_text() -> str needs { std.sys.Random } fails { CallError } {
 }
 
 /// Sends the user to log in. Gives the code and the secret that proves who asked for it.
-priv fn ask_user<S>(o: OAuth, place: Place, who: Registration, scopes: Vec<str>, mut state: S, on: (mut S, move ClientEvent) -> Reply) -> (str, str)
+priv fn ask_user<S>(o: OAuth, place: Place, who: Registration, scopes: Vec<str>, local: Reach, mut state: S, on: (mut S, move ClientEvent) -> Reply) -> (str, str)
     needs { std.sys.Random } fails { CallError } {
     if place.authorize == "" { fail denied("${place.issuer} has no way to log in") }
     if place.known && !list(place.meta, "code_challenge_methods_supported").contains("S256") { fail denied("${place.issuer} does not support PKCE") }
     let verifier = random_text()?
     let ticket = random_text()?
     let hash = std.crypto.sha256(verifier)
-    let to = place.authorize.clone()
+    // Something will open it, and that may do more with it than a browser.
+    let to = cut(safe(place.authorize, local)?, "#")
     add_query(mut to, "response_type", "code")
     add_query(mut to, "client_id", who.client_id)
     add_query(mut to, "redirect_uri", o.config.redirect_uri)
@@ -508,7 +519,7 @@ priv fn encode_params(form: Vec<(str, str)>) -> str {
 }
 
 /// Trades what `form` holds for a token.
-priv fn ask_token(mut o: OAuth, place: Place, to: str, who: Registration, form: Vec<(str, str)>, scopes: Vec<str>, local: bool) -> Tokens
+priv fn ask_token(mut o: OAuth, place: Place, to: str, who: Registration, form: Vec<(str, str)>, scopes: Vec<str>, local: Reach) -> Tokens
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup } fails { CallError } {
     let headers: Vec<(str, str)> = [("Content-Type", "application/x-www-form-urlencoded")]
     let full = form.clone()
@@ -569,7 +580,7 @@ priv fn basic(id: str, secret: str) -> str {
 }
 
 /// Asks the company's identity provider for an assertion that the authorization server takes.
-priv fn exchange(place: Place, token_url: str, client_id: str, secret: Option<str>, id_token: str, scopes: Vec<str>, local: bool) -> str
+priv fn exchange(place: Place, token_url: str, client_id: str, secret: Option<str>, id_token: str, scopes: Vec<str>, local: Reach) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { CallError } {
     let form: Vec<(str, str)> = [
         ("grant_type", TOKEN_EXCHANGE.clone()), ("requested_token_type", "urn:ietf:params:oauth:token-type:id-jag"),
@@ -722,7 +733,8 @@ pub fn await_redirect(redirect_uri: str, timeout_ms: u64) -> str
 }
 
 priv fn cut_slash(path: str) -> str {
-    let n = path.len()
-    while n > 0 && path[n - 1..n] == "/" { n -= 1 }
+    let bytes: [u8] = path
+    let n = bytes.len()
+    while n > 0 && bytes[n - 1] == '/' { n -= 1 }
     path[0..n].clone()
 }

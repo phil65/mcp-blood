@@ -53,8 +53,9 @@ pub fn HttpRequest.all(h: HttpRequest, name: str) -> Vec<str> {
 /// The token of an `Authorization: Bearer` header.
 pub fn HttpRequest.bearer(h: HttpRequest) -> Option<str> {
     let .Some(v) = h.header("Authorization") else { return .None }
-    if v.len() <= 7 || std.text.ascii_lower_str(v[0..7].clone()) != "bearer " { return .None }
-    let token: str = v[7..v.len()].trim().clone()
+    let at: u64 = v.find(" ") ?? 0
+    if std.text.ascii_lower_str(v[0..at].clone()) != "bearer" { return .None }
+    let token: str = v[at..v.len()].trim().clone()
     .Some(move token)
 }
 
@@ -79,6 +80,12 @@ priv struct Conn {
     open: bool
     rx: std.bytes.Bytes
     scan: u64
+    /// A chunked body so far, and how much of `rx` it took.
+    chunks: http.ChunkedDecoder
+    body: std.bytes.Bytes
+    fed: u64
+    /// The client may send its body.
+    invited: bool
     tx: std.bytes.Bytes
     sent: u64
     /// The stream that writes to it, if a request is being answered.
@@ -107,6 +114,8 @@ priv struct Stream {
     kind: StreamKind
     /// The path that a 2024-11-05 client posts to has this in it.
     token: str
+    /// Who opened it, for a 2024-11-05 client.
+    owner: Option<str>
     session: Option<u64>
     conn: Option<u64>
     keys: Vec<u64>
@@ -146,13 +155,15 @@ pub fn HttpCore.new(config: HttpConfig, seed: [u8]) -> HttpCore {
 const LOG: u64 = 1000
 /// A client that reads slower than this much piles up is cut off.
 const BACKLOG: u64 = 67_108_864
+/// How much a client may send ahead while it waits for an answer.
+const AHEAD: u64 = 1_048_576
 
 // --- Connections --------------------------------------------------------------------------------
 
 /// Registers a connection and gives its slot.
 pub fn HttpCore.connected(mut h: HttpCore) -> u64 {
     let c = Conn {
-        serial: h.next, open: true, rx: std.bytes.Bytes.new(), scan: 0, tx: std.bytes.Bytes.new(), sent: 0, stream: .None, http10: false, keep: true,
+        serial: h.next, open: true, rx: std.bytes.Bytes.new(), scan: 0, chunks: http.ChunkedDecoder.new(), body: std.bytes.Bytes.new(), fed: 0, invited: false, tx: std.bytes.Bytes.new(), sent: 0, stream: .None, http10: false, keep: true,
         ending: false, at: h.now, origin: .None,
     }
     h.next += 1
@@ -211,7 +222,11 @@ priv fn HttpCore.detach(mut h: HttpCore, i: u64, mut s: Server) {
     if h.streams[i].session.is_none() || h.streams[i].kind is .Old {
         h.streams[i].done = true
         let keys: Vec<u64> = h.streams[i].keys.clone()
-        for key in keys { s.cancel(key) }
+        for key in keys {
+            s.cancel(key)
+            // Its client never got to know the session.
+            if s.session_of(key) is .Some(id) && !h.used.contains(id) { s.end_session(id) }
+        }
         if h.streams[i].kind is .Old { if h.streams[i].session is .Some(id) { s.end_session(id) } }
     }
 }
@@ -221,10 +236,13 @@ priv fn HttpCore.stream(h: HttpCore, name: u64) -> Option<u64> {
     .None
 }
 
-/// Takes bytes from a connection.
-pub fn HttpCore.received(mut h: HttpCore, slot: u64, bytes: [u8]) {
+/// Takes bytes from a connection. Gives `false` when it should be closed.
+pub fn HttpCore.received(mut h: HttpCore, slot: u64, bytes: [u8]) -> bool {
+    // Nobody reads what comes after the last answer.
+    if h.conns[slot].ending { return true }
     h.conns[slot].rx.push_bytes(bytes)
     h.conns[slot].at = h.now
+    h.conns[slot].stream.is_none() || h.conns[slot].rx.len() <= AHEAD
 }
 
 /// The next complete request of a connection, once the last one is answered.
@@ -242,9 +260,9 @@ pub fn HttpCore.next_request(mut h: HttpCore, slot: u64) -> Option<(HttpRequest,
             let body: Vec<u8> = Vec.new()
             let used: u64 = end
             if head.chunked {
-                let d = http.ChunkedDecoder.new()
-                let out = std.bytes.Bytes.new()
-                let n: Result<u64, u16> = try { .Ok(d.feed_bounded(h.conns[slot].rx.view_of()[end..h.conns[slot].rx.len()], mut out, max)?) } catch {
+                // Goes on where the last read ended.
+                let at = end + h.conns[slot].fed
+                let n: Result<u64, u16> = try { .Ok(h.conns[slot].chunks.feed_bounded(h.conns[slot].rx.view_of()[at..h.conns[slot].rx.len()], mut h.conns[slot].body, max)?) } catch {
                     http.BadReply { .. } => .Err(400),
                     http.BodyTooLarge { .. } => .Err(413),
                 }
@@ -253,13 +271,17 @@ pub fn HttpCore.next_request(mut h: HttpCore, slot: u64) -> Option<(HttpRequest,
                         h.refuse(slot, status)
                         return .None
                     }
-                    .Ok(n) => used += n
+                    .Ok(n) => {
+                        h.conns[slot].fed += n
+                        used += h.conns[slot].fed
+                    }
                 }
-                if !d.is_done() {
+                if !h.conns[slot].chunks.is_done() {
                     if h.conns[slot].rx.len() > 2 * max + 65_536 { h.refuse(slot, 413) } else { h.invite(slot, head) }
                     return .None
                 }
-                body = out.view_of().to_vec()
+                body = h.conns[slot].body.view_of().to_vec()
+                h.conns[slot].body = std.bytes.Bytes.new()
             } else {
                 if head.content_length > max {
                     h.refuse(slot, 413)
@@ -277,6 +299,9 @@ pub fn HttpCore.next_request(mut h: HttpCore, slot: u64) -> Option<(HttpRequest,
             rest.push_bytes(h.conns[slot].rx.view_of()[used..h.conns[slot].rx.len()])
             h.conns[slot].rx = move rest
             h.conns[slot].scan = 0
+            h.conns[slot].chunks = http.ChunkedDecoder.new()
+            h.conns[slot].fed = 0
+            h.conns[slot].invited = false
             h.conns[slot].http10 = head.minor == 0
             h.conns[slot].keep = head.keep_alive
             h.conns[slot].origin = .None
@@ -287,7 +312,10 @@ pub fn HttpCore.next_request(mut h: HttpCore, slot: u64) -> Option<(HttpRequest,
 
 /// Tells a client that asked first to send its body.
 priv fn HttpCore.invite(mut h: HttpCore, slot: u64, head: http.RequestHead) {
-    if head.expect_continue && h.conns[slot].tx.len() == 0 { h.conns[slot].tx.push_str("HTTP/1.1 100 Continue\r\n\r\n") }
+    if head.expect_continue && !h.conns[slot].invited {
+        h.conns[slot].invited = true
+        h.conns[slot].tx.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+    }
 }
 
 priv fn HttpCore.refuse(mut h: HttpCore, slot: u64, status: u16) {
@@ -333,9 +361,15 @@ pub fn HttpCore.tick(mut h: HttpCore, now: u64, mut s: Server) -> Vec<u64> {
         if !h.conns[slot].open { continue }
         let quiet = now - std.num.min(now, h.conns[slot].at)
         if h.conns[slot].stream is .Some(name) {
-            if quiet < h.config.keep_alive_ms || h.conns[slot].tx.len() > 0 { continue }
+            let waiting = h.conns[slot].tx.len() - h.conns[slot].sent
+            if waiting > 0 {
+                // It has stopped reading.
+                if waiting > BACKLOG || quiet > 60_000 { close.push(slot) }
+                continue
+            }
+            if quiet < h.config.keep_alive_ms { continue }
             let .Some(i) = h.stream(name) else { continue }
-            if !h.streams[i].started { h.start(i, s) }
+            if !h.streams[i].started { h.begin(i, s) }
             h.chunk(slot, ":\n\n")
             h.conns[slot].at = now
         } else if quiet > 60_000 { close.push(slot) }
@@ -424,7 +458,7 @@ pub fn HttpCore.screen(mut h: HttpCore, slot: u64, r: HttpRequest) -> bool {
 pub fn HttpCore.accept(mut h: HttpCore, slot: u64, r: HttpRequest, body: [u8], principal: Option<str>, mut s: Server) {
     if h.config.sse_path is .Some(old) && s.legacy {
         if r.path == old && r.method == "GET" {
-            h.open_old(slot, r)
+            h.open_old(slot, principal)
             return
         }
         if r.path == "$old/message" && r.method == "POST" {
@@ -515,13 +549,13 @@ priv fn HttpCore.post(mut h: HttpCore, slot: u64, r: HttpRequest, body: [u8], pr
     for m in parsed.messages {
         match m {
             .Request(q) => {
-                let bad: Result<(), jsonrpc.RpcError> = if session.is_none() && q.method != "initialize" { try check_headers(s, r, q) } else { .Ok(()) }
+                let bad: Result<(), jsonrpc.RpcError> = if carries_version(m) || (session.is_none() && q.method != "initialize") { try check_headers(s, r, q) } else { .Ok(()) }
                 if move bad is .Err(e) {
                     let _ = try h.streams.remove(i)
                     h.answer(slot, HttpAnswer { status: 400, body: encode_error(q.id, e) })
                     return
                 }
-                if q.method == "initialize" && h.used.len() >= h.config.max_sessions {
+                if q.method == "initialize" && s.session_count() >= h.config.max_sessions {
                     let _ = try h.streams.remove(i)
                     h.answer(slot, HttpAnswer { status: 503, body: encode_error(q.id, jsonrpc.RpcError.new(-32603, "too many sessions")) })
                     return
@@ -529,7 +563,8 @@ priv fn HttpCore.post(mut h: HttpCore, slot: u64, r: HttpRequest, body: [u8], pr
                 let key = s.receive(q, session, principal)
                 h.streams[i].keys.push(key)
             }
-            .Notification(n) => if !s.receive_note(n, session) && !parsed.batch {
+            // Without a session, closing the response is what cancels: request IDs are not unique here.
+            .Notification(n) => if session.is_none() && n.method == "notifications/cancelled" {} else if !s.receive_note(n, session) && !parsed.batch {
                 let _ = try h.streams.remove(i)
                 h.rpc_error(slot, 400, jsonrpc.RpcError.invalid_params("invalid params"))
                 return
@@ -563,7 +598,7 @@ priv fn HttpCore.open_stream(mut h: HttpCore, kind: StreamKind, session: Option<
     let name = h.next
     h.next += 1
     h.streams.push(Stream {
-        name, kind: kind.clone(), token: "", session, conn: .None, keys: Vec.new(), started: false, primed: false, resumable: false, batch: false,
+        name, kind: kind.clone(), token: "", owner: .None, session, conn: .None, keys: Vec.new(), started: false, primed: false, resumable: false, batch: false,
         answers: Vec.new(), log: Vec.new(), first: 0, delivered: 0, done: false, at: h.now,
     })
     name
@@ -587,7 +622,7 @@ priv fn HttpCore.resume(mut h: HttpCore, slot: u64, r: HttpRequest, session: u64
             let name: u64 = std.num.parse_u64(last[0..dash]) ?? 0
             if h.stream(name) is .Some(i) && h.streams[i].session == .Some(session) {
                 found = .Some(i)
-                from = .Some((std.num.parse_u64(last[dash + 1..last.len()]) ?? 0) + 1)
+                from = .Some(std.num.min(std.num.parse_u64(last[dash + 1..last.len()]) ?? 0, std.u64.MAX - 1) + 1)
             }
         }
         if found.is_none() {
@@ -609,16 +644,16 @@ priv fn HttpCore.resume(mut h: HttpCore, slot: u64, r: HttpRequest, session: u64
         h.conns[old].stream = .None
         h.conns[old].ending = true
     }
-    if from is .Some(n) { h.streams[i].delivered = std.num.max(n, h.streams[i].first) }
-    h.streams[i].started = false
     h.attach(i, slot)
-    h.start(i, s)
-    let n = h.streams[i].delivered
+    h.open_events(i)
+    // What was dropped cannot be sent again.
+    let n = std.num.max(from ?? h.streams[i].delivered, h.streams[i].first)
     while n < h.streams[i].first + h.streams[i].log.len() {
         h.chunk(slot, event_text(h.streams[i].name, n, h.streams[i].log[n - h.streams[i].first]))
         n += 1
     }
     h.streams[i].delivered = n
+    h.prime(i, s)
     if h.streams[i].done { h.end_stream(i) }
 }
 
@@ -649,7 +684,7 @@ pub fn HttpCore.route(mut h: HttpCore, mut s: Server) {
 priv fn HttpCore.send(mut h: HttpCore, i: u64, key: u64, o: Outgoing, mut s: Server) {
     if o.retry_ms is .Some(ms) {
         if h.streams[i].conn is .Some(slot) && h.streams[i].resumable {
-            if !h.streams[i].started { h.start(i, s) }
+            if !h.streams[i].started { h.begin(i, s) }
             if h.streams[i].primed {
                 h.chunk(slot, "retry: $ms\n\n")
                 h.end_response(slot)
@@ -665,8 +700,14 @@ priv fn HttpCore.send(mut h: HttpCore, i: u64, key: u64, o: Outgoing, mut s: Ser
         h.streams[i].keys = move kept
     }
     let opened: Option<u64> = if o.last { s.session_of(key) } else { .None }
+    if o.dropped {
+        if h.streams[i].keys.len() > 0 || h.streams[i].kind is .Old || h.streams[i].done { return }
+        // Nothing is left to wait for, but the HTTP request needs an end.
+        if !h.streams[i].started { h.begin(i, s) }
+        h.end_stream(i)
+        return
+    }
     if h.streams[i].kind is .Old {
-        if opened.is_some() { h.streams[i].session = opened }
         h.emit(i, o.text)
         return
     }
@@ -691,9 +732,7 @@ priv fn HttpCore.send(mut h: HttpCore, i: u64, key: u64, o: Outgoing, mut s: Ser
             h.answer(slot, HttpAnswer { status: o.status, headers: move headers, body: move body })
             return
         }
-        h.start(i, s)
-        let early: Vec<str> = h.streams[i].answers.clone()
-        for text in early { h.emit(i, text) }
+        h.begin(i, s)
     }
     h.emit(i, o.text)
     if h.streams[i].keys.len() == 0 {
@@ -724,14 +763,24 @@ priv fn HttpCore.emit(mut h: HttpCore, i: u64, text: str) {
     }
 }
 
-/// Opens the SSE response.
-priv fn HttpCore.start(mut h: HttpCore, i: u64, s: Server) {
+/// Turns the answer into a stream, with what is there of it.
+priv fn HttpCore.begin(mut h: HttpCore, i: u64, s: Server) {
+    h.open_events(i)
+    h.prime(i, s)
+    for text in std.mem.take(mut h.streams[i].answers) { h.emit(i, text) }
+}
+
+priv fn HttpCore.open_events(mut h: HttpCore, i: u64) {
     let .Some(slot) = h.streams[i].conn else { return }
     h.streams[i].started = true
     h.head(slot, 200, [("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache, no-transform"), ("X-Accel-Buffering", "no")])
     if !h.conns[slot].http10 { h.conns[slot].tx.push_str("Transfer-Encoding: chunked\r\n") } else { h.conns[slot].keep = false }
     h.conns[slot].tx.push_str("\r\n")
-    // Older clients take an event without data for a broken message.
+}
+
+/// Gives the client an event ID to come back with. Older clients take an event without data for a
+/// broken message.
+priv fn HttpCore.prime(mut h: HttpCore, i: u64, s: Server) {
     if h.streams[i].resumable && !h.streams[i].primed && h.streams[i].session is .Some(id) && s.session_version(id) == .Some("2025-11-25") {
         h.streams[i].primed = true
         h.emit(i, "")
@@ -801,31 +850,37 @@ priv fn HttpCore.token(mut h: HttpCore) -> str {
 
 // --- HTTP+SSE of 2024-11-05 ---------------------------------------------------------------------
 
-priv fn HttpCore.open_old(mut h: HttpCore, slot: u64, r: HttpRequest) {
-    let _ = r
+priv fn HttpCore.open_old(mut h: HttpCore, slot: u64, principal: Option<str>) {
     let _ = h.open_stream(.Old, .None)
     let i = h.streams.len() - 1
+    h.streams[i].owner = principal.clone()
     h.streams[i].token = h.token()
-    h.streams[i].started = true
     h.attach(i, slot)
-    h.head(slot, 200, [("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache, no-transform"), ("X-Accel-Buffering", "no")])
-    if !h.conns[slot].http10 { h.conns[slot].tx.push_str("Transfer-Encoding: chunked\r\n") }
-    h.conns[slot].tx.push_str("\r\n")
+    h.open_events(i)
     h.chunk(slot, "event: endpoint\ndata: ${h.config.sse_path ?? ""}/message?session=${h.streams[i].token}\n\n")
 }
 
 priv fn HttpCore.post_old(mut h: HttpCore, slot: u64, r: HttpRequest, body: [u8], principal: Option<str>, mut s: Server) {
     for i in 0..h.streams.len() {
         if !(h.streams[i].kind is .Old) || r.query != "session=${h.streams[i].token}" || h.streams[i].conn.is_none() { continue }
-        let session = h.streams[i].session
-        if session is .Some(id) && s.session_principal(id) != principal { break }
+        if h.streams[i].owner != principal { break }
         let parsed = parse(body)
         for (id, e) in parsed.errors { h.emit(i, encode_error(id, e)) }
         for m in parsed.messages {
+            let session = h.streams[i].session
             match m {
                 .Request(q) => {
+                    if carries_version(m) {
+                        h.emit(i, encode_error(q.id, jsonrpc.RpcError.invalid_request_msg("this protocol version has another transport")))
+                        continue
+                    }
+                    if q.method == "initialize" && s.session_count() >= h.config.max_sessions {
+                        h.emit(i, encode_error(q.id, jsonrpc.RpcError.new(-32603, "too many sessions")))
+                        continue
+                    }
                     let key = s.receive(q, session, principal)
                     h.streams[i].keys.push(key)
+                    if session.is_none() { h.streams[i].session = s.session_of(key) }
                 }
                 .Notification(n) => { let _ = s.receive_note(n, session) }
                 .Response(a) => s.receive_response(a, session)

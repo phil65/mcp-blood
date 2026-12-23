@@ -62,6 +62,8 @@ pub struct Outgoing {
     /// Ends the HTTP connection, not the request: the client should come back for the rest in so
     /// many milliseconds. `text` is empty.
     pub retry_ms: Option<u64> = .None
+    /// The client gave up on the request: nothing is sent, and nothing follows. `text` is empty.
+    pub dropped: bool = false
 }
 
 priv struct Active {
@@ -255,15 +257,16 @@ pub fn Server.prompts_changed(mut s: Server) { s.broadcast("notifications/prompt
 
 pub fn Server.resources_changed(mut s: Server) { s.broadcast("notifications/resources/list_changed", "{}", .Resources) }
 
-/// Tells the clients that subscribed to this resource that it has changed.
+/// Tells the clients that subscribed to this resource that it has changed: all of them, as
+/// subscribing needs no permission. The URI is all they learn.
 pub fn Server.resource_updated(mut s: Server, uri: str) {
     s.broadcast("notifications/resources/updated", std.json.encode(ResourceUpdatedNotificationParams { uri: uri.clone() }), .Resource(uri.clone()))
 }
 
 /// Tells the clients that listen to this task about its state (extension
-/// `io.modelcontextprotocol/tasks`).
-pub fn Server.task_changed(mut s: Server, task: DetailedTask) {
-    s.broadcast("notifications/tasks", std.json.encode(task), .Task(task.task_id.clone()))
+/// `io.modelcontextprotocol/tasks`), if they are its `owner`: the [[Req.principal]] it was started for.
+pub fn Server.task_changed(mut s: Server, task: DetailedTask, owner: Option<str>) {
+    s.broadcast("notifications/tasks", std.json.encode(task), .Task { id: task.task_id.clone(), owner: owner.clone() })
 }
 
 /// Text content, the most common kind.
@@ -413,6 +416,7 @@ pub fn Server.cancel(mut s: Server, key: u64) {
     let listening = s.active[i].listen.is_some()
     let gone: Option<Active> = (try s.active.remove(i)).ok()
     if move gone is .Some(a) {
+        s.out.push(Outgoing { to: .Request(key), text: "", last: true, dropped: true })
         if !listening { s.events.push(.Cancelled(a.req.clone())) }
     }
 }
@@ -427,6 +431,8 @@ pub fn Server.end_subscriptions(mut s: Server) {
         s.finish(key, result)
     }
 }
+
+pub fn Server.session_count(s: Server) -> u64 { s.sessions.len() }
 
 /// Finds a session by the name HTTP clients use.
 pub fn Server.session_named(s: Server, token: str) -> Option<u64> {
@@ -651,7 +657,7 @@ priv enum Topic {
     Prompts
     Resources
     Resource(str)
-    Task(str)
+    Task { id: str, owner: Option<str> }
 }
 
 priv fn yes(b: Option<bool>) -> bool { b ?? false }
@@ -673,25 +679,25 @@ priv fn Server.listen(mut s: Server, i: u64, asked: SubscriptionFilter) {
     s.out.push(Outgoing { to: .Request(req.key), text: encode_note("notifications/subscriptions/acknowledged", text) })
 }
 
-priv fn wanted(f: SubscriptionFilter, topic: Topic) -> bool {
+priv fn wanted(f: SubscriptionFilter, topic: Topic, who: Option<str>) -> bool {
     match topic {
         .Tools => yes(f.tools_list_changed)
         .Prompts => yes(f.prompts_list_changed)
         .Resources => yes(f.resources_list_changed)
         .Resource(uri) => f.resource_subscriptions.contains(uri)
-        .Task(id) => f.task_ids.contains(id)
+        .Task { id, owner } => owner == who && f.task_ids.contains(id)
     }
 }
 
 priv fn Server.broadcast(mut s: Server, method: str, params: str, topic: Topic) {
     let out: Vec<Outgoing> = Vec.new()
     for a in s.active {
-        if a.listen is .Some(f) && wanted(f, topic) {
+        if a.listen is .Some(f) && wanted(f, topic, a.req.principal) {
             out.push(Outgoing { to: .Request(a.req.key), text: encode_note(method, with_meta(params, META_SUBSCRIPTION, std.json.encode(a.req.id))) })
         }
     }
     for x in s.sessions {
-        let wants = match topic { .Resource(uri) => x.resources.contains(uri), .Task(_) => false, _ => true }
+        let wants = match topic { .Resource(uri) => x.resources.contains(uri), .Task { .. } => false, _ => true }
         if wants { out.push(Outgoing { to: .Session(x.id), text: encode_note(method, params) }) }
     }
     for o in move out { s.out.push(move o) }

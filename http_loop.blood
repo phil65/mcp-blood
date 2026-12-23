@@ -41,6 +41,8 @@ pub fn serve_http_with<S>(
         while server.next_event() is .Some(e) { on(mut state, e.clone(), mut server) }
         if server.stopping && !ending {
             ending = true
+            // Whoever connects now would wake this loop for nothing.
+            let _ = try std.sys.Poll.deregister_fd(mut poller, listener.borrow())
             server.end_subscriptions()
         }
         h.route(mut server)
@@ -68,7 +70,10 @@ pub fn serve_http_with<S>(
                         hang_up(slot, mut h, mut server, mut fds, mut poller)
                         continue
                     }
-                    .Ok(_) => h.received(slot, input.view_of())
+                    .Ok(_) => if !h.received(slot, input.view_of()) {
+                        hang_up(slot, mut h, mut server, mut fds, mut poller)
+                        continue
+                    }
                     .Err(x) => if !waits(x) {
                         hang_up(slot, mut h, mut server, mut fds, mut poller)
                         continue

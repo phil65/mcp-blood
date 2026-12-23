@@ -186,29 +186,35 @@ priv fn decode(mut p: Pipe) fails { CallError } {
 
 priv fn pipe_status(p: Pipe) -> u16 { if p.head is .Some(h) { h.status } else { 0 } }
 
+/// A header's value. Several headers with this name count as one list.
 priv fn pipe_header(p: Pipe, name: str) -> Option<str> {
     let .Some(h) = p.head else { return .None }
     let want = std.text.ascii_lower_str(name)
+    let all: Vec<str> = Vec.new()
     for line in h.headers.split("\r\n") {
         let at: u64 = line.find(":") ?? line.len()
-        if at < line.len() && std.text.ascii_lower_str(line[0..at].clone()) == want { return .Some(line[at + 1..line.len()].trim().clone()) }
+        if at < line.len() && std.text.ascii_lower_str(line[0..at].clone()) == want { all.push(line[at + 1..line.len()].trim().clone()) }
     }
-    .None
+    if all.len() > 0 { .Some(std.text.join(all, ", ")) } else { .None }
 }
 
 priv fn is_events(p: Pipe) -> bool { std.text.ascii_lower_str(pipe_header(p, "Content-Type") ?? "").starts_with(SSE_TYPE) }
 
-/// Waits until something arrives on one of the descriptors, or for `ms`.
-priv fn wait_any(raws: [i32], ms: u64) needs { std.sys.Poll } {
+/// Waits until something arrives on one of the descriptors, or for `ms`. Gives `false` if nothing
+/// did, and `true` if it cannot tell.
+priv fn wait_any(raws: [i32], ms: u64) -> bool needs { std.sys.Poll } {
     let opened: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+    let seen = true
     if move opened is .Ok(poller) {
+        let ok = true
         for i in 0..raws.len() {
             let fd = std.os.from_raw(raws[i])
-            let _ = try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: i }, std.sys.Interest.of(.Readable))
+            if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: i }, std.sys.Interest.of(.Readable))).is_err() { ok = false }
             let _ = std.os.into_raw(move fd)
         }
         let events: Vec<std.sys.PollEvent> = Vec.new()
-        let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(ms * 1_000_000))
+        if ok { seen = (try std.sys.Poll.wait(mut poller, mut events, .Some(ms * 1_000_000))).is_err() || events.len() > 0 }
         let _ = try std.sys.Poll.close(mut poller)
     }
+    seen
 }

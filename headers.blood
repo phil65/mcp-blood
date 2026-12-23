@@ -82,14 +82,19 @@ priv fn elements(json: str) -> Option<Vec<str>> {
 
 /// The value of a parameter as header text, or `.None` when it is missing, null or not simple.
 priv fn param_text(arguments: str, path: [str]) -> Option<str> {
+    let raw: str = param_raw(arguments, path) ?? "null"
+    if raw == "null" || raw.starts_with("{") || raw.starts_with("[") { return .None }
+    if raw.starts_with("\"") { (try { std.json.decode<str>(raw)? }).ok() } else { .Some(move raw) }
+}
+
+/// The JSON of a parameter.
+priv fn param_raw(arguments: str, path: [str]) -> Option<str> {
     let at: str = arguments.clone()
     for key in path {
         let next: Option<str> = json_field(at, key)
         if next is .Some(v) { at = v.clone() } else { return .None }
     }
-    let raw: str = at.trim().clone()
-    if raw == "null" || raw.starts_with("{") || raw.starts_with("[") { return .None }
-    if raw.starts_with("\"") { (try { std.json.decode<str>(raw)? }).ok() } else { .Some(move raw) }
+    .Some(at.trim().clone())
 }
 
 /// Text for a header: as it is, or as `=?base64?…?=` when a header cannot hold it.
@@ -138,7 +143,7 @@ priv fn check_headers(s: Server, h: HttpRequest, r: jsonrpc.Request) fails { jso
     if r.method == "tools/call" {
         let arguments: str = json_field(params, "arguments") ?? "{}"
         for p in s.param_headers.get_cloned(name ?? "") ?? [] {
-            same_header(h, "Mcp-Param-${p.name}", param_text(arguments, p.path), !(json_field(arguments, p.path[0]) ?? "").starts_with("\""))?
+            same_header(h, "Mcp-Param-${p.name}", param_text(arguments, p.path), !(param_raw(arguments, p.path) ?? "").starts_with("\""))?
         }
     }
 }

@@ -283,6 +283,18 @@ priv fn Client.initialize<S>(mut c: Client, mut state: S, on: (mut S, move Clien
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Tls, http.HostLookup } fails { CallError } {
     c.version = ""
     c.session = .None
+    if c.link is .Http {
+        // It belongs to the session before.
+        let before: Option<Pipe> = move c.standing
+        c.standing = .None
+        match move before {
+            .Some(p) => close_pipe(move p)
+            .None => {}
+        }
+        c.sse = SseReader.new()
+        c.stand_at = 0
+        c.stood = 0
+    }
     let params = InitializeRequestParams { protocol_version: legacy_versions()[0].clone(), capabilities: c.config.capabilities.clone(), client_info: c.config.info.clone() }
     let request = Request<InitializeResult> { method: "initialize", params: std.json.encode(params) }
     let first: Result<InitializeResult, CallError> = try c.call(request, mut state, on)
@@ -320,6 +332,7 @@ pub fn Client.call<R: std.Json, S>(mut c: Client, request: Request<R>, mut state
 /// [[Client.call]] for methods this library does not know: takes and gives JSON.
 pub fn Client.call_raw<S>(mut c: Client, method: str, params: str, mut state: S, on: (mut S, move ClientEvent) -> Reply) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Tls, http.HostLookup } fails { CallError } {
+    let params: str = if params.trim() == "" { "{}" } else { params.clone() }
     let now: str = params.clone()
     let listed = false
     let renewed = false
@@ -712,7 +725,7 @@ priv fn Client.idle(mut c: Client, moved: bool, raws: [i32]) needs { std.sys.Pol
         c.check_time()?
         let all = raws.to_vec()
         if c.standing is .Some(p) { if !c.quiet { all.push(p.raw) } }
-        wait_any(all, c.look())
+        let _ = wait_any(all, c.look())
     }
 }
 
@@ -744,8 +757,8 @@ priv fn Client.tend<S>(mut c: Client, id: Option<jsonrpc.Id>, mut state: S, on: 
             if refused || p.done {
                 close_pipe(move p)
                 c.standing = .None
-                // Servers need not have this stream.
-                c.stand_at = if refused { NEVER } else { now_ms() + (c.sse.retry_ms ?? 1000) }
+                // Servers need not have this stream. A token may be renewed by the next call.
+                c.stand_at = if refused && c.stood == 401 { now_ms() + 1000 } else if refused { NEVER } else { now_ms() + (c.sse.retry_ms ?? 1000) }
             } else { c.standing = .Some(move p) }
         }
     }
@@ -799,6 +812,7 @@ priv fn Client.headers(mut c: Client, verb: http.Method, url: str, extra: Vec<(s
 priv fn Client.open<S>(mut c: Client, verb: http.Method, url: str, body: Option<str>, extra: Vec<(str, str)>, id: Option<jsonrpc.Id>, mut state: S, on: (mut S, move ClientEvent) -> Reply) -> Pipe
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Tls, http.HostLookup } fails { CallError } {
     let tries: u64 = 0
+    let nonces: u64 = 0
     loop {
         let headers = c.headers(verb, url, extra)
         let p = open_pipe(verb, url, headers, body)?
@@ -821,12 +835,18 @@ priv fn Client.open<S>(mut c: Client, verb: http.Method, url: str, body: Option<
         let challenge: str = pipe_header(p, "WWW-Authenticate") ?? ""
         if (status != 401 && status != 403) || (status == 403 && !challenge.contains("insufficient_scope")) {
             // The server may want another nonce from now on.
-            if nonce is .Some(n) { set_nonce(mut c, n) }
+            if nonce is .Some(n) { let _ = set_nonce(mut c, n) }
             return move p
         }
         close_pipe(move p)
+        if nonces < 3 && nonce is .Some(n) && challenge.contains("use_dpop_nonce") && set_nonce(mut c, n) {
+            // The token was not looked at yet.
+            nonces += 1
+            continue
+        }
         if c.oauth.is_none() || tries >= 3 { fail CallError.Unauthorized { why: challenge } }
-        authorize(mut c, status, challenge, nonce, tries == 0, mut state, on)?
+        if nonce is .Some(n) { let _ = set_nonce(mut c, n) }
+        authorize(mut c, status, challenge, tries == 0, mut state, on)?
         tries += 1
         continue
     }
@@ -895,7 +915,7 @@ priv fn Client.send_http<S>(mut c: Client, id: jsonrpc.Id, method: str, params: 
     let gone = status == 404 && c.session.is_some() && method != "initialize"
     if c.early is .Some(o) { if !gone { return o.clone() } }
     if status >= 300 { fail CallError.Http { status, body } }
-    fail CallError.Malformed("no answer to $method, but: ${body[0..std.num.min(body.len(), 200)]}")
+    fail CallError.Malformed("no answer to $method, but: ${body[0..body.floor_char_boundary(200)]}")
 }
 
 /// Handles the messages of a stream until the answer. `.None` when the stream ends without one.
@@ -953,7 +973,7 @@ priv fn Client.reopen<S>(mut c: Client, mut sse: SseReader, id: Option<jsonrpc.I
 priv fn Client.pause(c: Client, ms: u64) needs { std.sys.Clock, std.tasks.Tasks } fails { CallError } {
     let left = ms
     while left > 0 {
-        if c.is_cancelled() { fail CallError.Stopped }
+        c.check_time()?
         let step = std.num.min(left, LOOK_MS)
         std.sys.Clock.sleep(std.time.Duration { ns: step.to_i64() * 1_000_000 })
         left -= step
@@ -966,11 +986,18 @@ priv fn Client.hear<S>(mut c: Client, mut state: S, on: (mut S, move ClientEvent
     // On a share, this is what it is for.
     let prefix = std.mem.replace(mut c.prefix, "")
     let wanted = std.mem.replace(mut c.config.standing, true)
+    let renewed = false
     let r: Result<(), CallError> = try {
         while !c.is_cancelled() {
             if c.link is .Stdio { let _ = c.read_stdio(.None, mut state, on)? } else {
                 let moved = c.tend(.None, mut state, on)?
-                if c.stood != 0 && c.standing.is_none() { fail CallError.Http { status: c.stood, body: "" } }
+                if c.stood == 401 && c.standing.is_none() && c.oauth.is_some() && !renewed {
+                    // A call gets another token.
+                    renewed = true
+                    let _ = c.call_raw("ping", "{}", mut state, on)?
+                    c.stood = 0
+                    c.stand_at = 0
+                } else if c.stood != 0 && c.standing.is_none() { fail CallError.Http { status: c.stood, body: "" } }
                 // Silence is normal here.
                 c.heard = now_ms()
                 c.idle(moved, [])?
@@ -1033,7 +1060,7 @@ pub fn Client.close(move c: Client)
         let r: Result<Pipe, CallError> = try open_pipe(.Delete, c.url.clone(), headers, .None)
         if move r is .Ok(p) {
             // What it answers does not matter, but it should have the request.
-            wait_any([p.raw], 1000)
+            let _ = wait_any([p.raw], 1000)
             close_pipe(move p)
         }
     }

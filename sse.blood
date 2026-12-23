@@ -3,6 +3,8 @@
 namespace mcp
 
 const SSE_MAX: u64 = 268_435_456
+/// A day.
+const RETRY_MAX: u64 = 86_400_000
 
 @derive(std.Eq)
 pub struct SseMessage {
@@ -73,13 +75,15 @@ priv fn SseReader.field(mut r: SseReader, line: str) {
     let colon: u64 = line.find(":") ?? line.len()
     let name = line[0..colon]
     let from = std.num.min(colon + 1, line.len())
-    if from < line.len() && line[from..from + 1] == " " { from += 1 }
+    // Bytes: cutting a string inside a character ends the program.
+    let bytes: [u8] = line
+    if from < bytes.len() && bytes[from] == ' ' { from += 1 }
     let value = line[from..line.len()]
     match name {
         "event" => r.event = value.clone(),
         "data" => r.data = .Some(if r.data is .Some(d) { "$d\n$value" } else { value.clone() }),
         "id" => r.last_id = value.clone(),
-        "retry" => if (try std.num.parse_u64(value)).ok() is .Some(ms) { r.retry_ms = .Some(ms) },
+        "retry" => if (try std.num.parse_u64(value)).ok() is .Some(ms) { r.retry_ms = .Some(std.num.min(ms, RETRY_MAX)) },
         _ => {}
     }
 }

@@ -61,21 +61,19 @@ pub fn json_text(json: str, key: str) -> Option<str> {
 /// Puts `"key":raw` first in an object that does not have this key yet.
 priv fn with_default(json: str, key: str, raw: str) -> str {
     if json_field(json, key).is_some() { return json.clone() }
-    let from = (json.find("{") ?? 0) + 1
-    let rest: str = json[from..json.len()]
+    let .Some(start) = (try json.find("{")).ok() else { return json.clone() }
+    let rest: str = json[start + 1..json.len()]
     let comma: str = if rest.trim() == "}" { "" } else { "," }
     "{${std.json.encode(key)}:$raw$comma$rest"
 }
 
-/// Adds a member to the object's `_meta`.
+/// Adds a member to the object's `_meta`, unless it has it.
 priv fn with_meta(json: str, key: str, raw: str) -> str {
-    if json_field(json, "_meta") is .Some(meta) {
-        if meta.trim() != "null" {
-            let from = json.find(meta) ?? 0
-            return "${json[0..from]}${with_default(meta, key, raw)}${json[from + meta.len()..json.len()]}"
-        }
-    }
-    with_default(json, "_meta", "{${std.json.encode(key)}:$raw}")
+    let one = "{${std.json.encode(key)}:$raw}"
+    let .Some(meta) = json_field(json, "_meta") else { return with_default(json, "_meta", one) }
+    let parts: Vec<str> = ["\"_meta\":${if members(meta).is_some() { with_default(meta, key, raw) } else { one }}"]
+    for (name, value) in members(json) ?? [] { if name != "_meta" { parts.push("${std.json.encode(name)}:$value") } }
+    "{${std.text.join(parts, ",")}}"
 }
 
 priv fn encode_request(id: jsonrpc.Id, method: str, params: str) -> str {
@@ -150,12 +148,22 @@ priv fn parse(raw: [u8]) -> Parsed {
     let at = std.json.skip_ws(raw, 0)
     if at < raw.len() && raw[at] == '[' {
         out.batch = true
+        let few = true
         let ok = try {
             let c = std.json.Cursor.new(raw)
-            while c.next_elem()? is .Some(e) { parse_one(e.raw()?, mut out) }
-            c.at_end() || true
+            let n: u64 = 0
+            while few && c.next_elem()? is .Some(e) {
+                n += 1
+                if n > LIMITS.max_batch_len { few = false } else { parse_one(e.raw()?, mut out) }
+            }
+            !few || c.at_end()
         } catch { std.json.Bad { .. } => false }
-        if !ok || (out.messages.len() == 0 && out.errors.len() == 0) { out.errors.push((jsonrpc.Id.Null, jsonrpc.RpcError.parse_error())) }
+        // All or nothing: the start of a broken batch must not run.
+        if !ok || !few || (out.messages.len() == 0 && out.errors.len() == 0) {
+            out.messages.clear()
+            out.errors.clear()
+            out.errors.push((jsonrpc.Id.Null, if !few { jsonrpc.RpcError.invalid_request_msg("the batch is too long") } else { jsonrpc.RpcError.parse_error() }))
+        }
     } else { parse_one(raw, mut out) }
     move out
 }
