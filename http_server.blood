@@ -209,6 +209,7 @@ pub fn HttpCore.disconnected(mut h: HttpCore, slot: u64, mut s: Server) {
     h.conns[slot].open = false
     h.conns[slot].rx = std.bytes.Bytes.new()
     h.conns[slot].tx = std.bytes.Bytes.new()
+    h.conns[slot].body = std.bytes.Bytes.new()
     if h.conns[slot].stream is .Some(name) {
         if h.stream(name) is .Some(i) { h.detach(i, mut s) }
     }
@@ -242,12 +243,15 @@ pub fn HttpCore.received(mut h: HttpCore, slot: u64, bytes: [u8]) -> bool {
     if h.conns[slot].ending { return true }
     h.conns[slot].rx.push_bytes(bytes)
     h.conns[slot].at = h.now
-    h.conns[slot].stream.is_none() || h.conns[slot].rx.len() <= AHEAD
+    !h.is_waiting(slot) || h.conns[slot].rx.len() <= AHEAD
 }
+
+/// Whether the next request has to wait: for the answer to the last one, or for the client to read.
+priv fn HttpCore.is_waiting(h: HttpCore, slot: u64) -> bool { h.conns[slot].stream.is_some() || h.conns[slot].tx.len() > AHEAD }
 
 /// The next complete request of a connection, once the last one is answered.
 pub fn HttpCore.next_request(mut h: HttpCore, slot: u64) -> Option<(HttpRequest, Vec<u8>)> {
-    if !h.conns[slot].open || h.conns[slot].ending || h.conns[slot].stream.is_some() || h.conns[slot].rx.len() == 0 { return .None }
+    if !h.conns[slot].open || h.conns[slot].ending || h.is_waiting(slot) || h.conns[slot].rx.len() == 0 { return .None }
     let step = http.next_head(h.conns[slot].rx.view_of(), mut h.conns[slot].scan)
     match step {
         .More => .None
@@ -320,6 +324,7 @@ priv fn HttpCore.invite(mut h: HttpCore, slot: u64, head: http.RequestHead) {
 
 priv fn HttpCore.refuse(mut h: HttpCore, slot: u64, status: u16) {
     h.conns[slot].keep = false
+    h.conns[slot].body = std.bytes.Bytes.new()
     h.answer(slot, HttpAnswer { status, content_type: "text/plain", body: http.reason(status) })
 }
 
@@ -541,7 +546,20 @@ priv fn HttpCore.post(mut h: HttpCore, slot: u64, r: HttpRequest, body: [u8], pr
             return
         }
     }
-    let name = h.open_stream(.Post, session)
+    // Before any of them runs.
+    for m in parsed.messages {
+        let .Request(q) = m else { continue }
+        let bad: Result<(), jsonrpc.RpcError> = if carries_version(m) || (session.is_none() && q.method != "initialize") { try check_headers(s, r, q) } else { .Ok(()) }
+        if move bad is .Err(e) {
+            h.answer(slot, HttpAnswer { status: 400, body: encode_error(q.id, e) })
+            return
+        }
+        if q.method == "initialize" && s.session_count() >= h.config.max_sessions {
+            h.answer(slot, HttpAnswer { status: 503, body: encode_error(q.id, jsonrpc.RpcError.new(-32603, "too many sessions")) })
+            return
+        }
+    }
+    let _ = h.open_stream(.Post, session)
     let i = h.streams.len() - 1
     h.streams[i].batch = parsed.batch
     h.streams[i].resumable = session.is_some()
@@ -549,22 +567,10 @@ priv fn HttpCore.post(mut h: HttpCore, slot: u64, r: HttpRequest, body: [u8], pr
     for m in parsed.messages {
         match m {
             .Request(q) => {
-                let bad: Result<(), jsonrpc.RpcError> = if carries_version(m) || (session.is_none() && q.method != "initialize") { try check_headers(s, r, q) } else { .Ok(()) }
-                if move bad is .Err(e) {
-                    let _ = try h.streams.remove(i)
-                    h.answer(slot, HttpAnswer { status: 400, body: encode_error(q.id, e) })
-                    return
-                }
-                if q.method == "initialize" && s.session_count() >= h.config.max_sessions {
-                    let _ = try h.streams.remove(i)
-                    h.answer(slot, HttpAnswer { status: 503, body: encode_error(q.id, jsonrpc.RpcError.new(-32603, "too many sessions")) })
-                    return
-                }
                 let key = s.receive(q, session, principal)
                 h.streams[i].keys.push(key)
             }
-            // Without a session, closing the response is what cancels: request IDs are not unique here.
-            .Notification(n) => if session.is_none() && n.method == "notifications/cancelled" {} else if !s.receive_note(n, session) && !parsed.batch {
+            .Notification(n) => if cancels_blindly(n, session) {} else if !s.receive_note(n, session) && !parsed.batch {
                 let _ = try h.streams.remove(i)
                 h.rpc_error(slot, 400, jsonrpc.RpcError.invalid_params("invalid params"))
                 return
@@ -584,8 +590,10 @@ priv fn HttpCore.post(mut h: HttpCore, slot: u64, r: HttpRequest, body: [u8], pr
         return
     }
     h.attach(i, slot)
-    let _ = name
 }
+
+/// Request IDs are unique only within a session. Without one, a client cancels by closing the response.
+priv fn cancels_blindly(n: jsonrpc.Notification, session: Option<u64>) -> bool { session.is_none() && n.method == "notifications/cancelled" }
 
 /// Whether a message is of the revision without sessions.
 priv fn carries_version(m: jsonrpc.Message) -> bool {
@@ -882,7 +890,7 @@ priv fn HttpCore.post_old(mut h: HttpCore, slot: u64, r: HttpRequest, body: [u8]
                     h.streams[i].keys.push(key)
                     if session.is_none() { h.streams[i].session = s.session_of(key) }
                 }
-                .Notification(n) => { let _ = s.receive_note(n, session) }
+                .Notification(n) => if !cancels_blindly(n, session) { let _ = s.receive_note(n, session) }
                 .Response(a) => s.receive_response(a, session)
             }
         }

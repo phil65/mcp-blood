@@ -213,7 +213,12 @@ priv fn wait_any(raws: [i32], ms: u64) -> bool needs { std.sys.Poll } {
             let _ = std.os.into_raw(move fd)
         }
         let events: Vec<std.sys.PollEvent> = Vec.new()
-        if ok { seen = (try std.sys.Poll.wait(mut poller, mut events, .Some(ms * 1_000_000))).is_err() || events.len() > 0 }
+        if ok {
+            seen = match (try std.sys.Poll.wait(mut poller, mut events, .Some(ms * 1_000_000))) {
+                .Ok(_) => events.len() > 0
+                .Err(e) => !e.is_interrupted()
+            }
+        }
         let _ = try std.sys.Poll.close(mut poller)
     }
     seen

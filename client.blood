@@ -132,7 +132,7 @@ pub struct Client {
     priv sse: SseReader
     /// When to open it again.
     priv stand_at: u64
-    /// The status with which the server refused it.
+    /// The status with which the server last answered it, 406 for something else than events.
     priv stood: u16
     /// Leaves the standing stream alone.
     priv quiet: bool
@@ -749,7 +749,9 @@ priv fn Client.tend<S>(mut c: Client, id: Option<jsonrpc.Id>, mut state: S, on: 
             if got.is_err() { p.done = true }
             moved = got is .Ok(true)
             let refused = p.head.is_some() && (pipe_status(p) != 200 || !is_events(p))
-            if refused { c.stood = pipe_status(p) } else {
+            if p.head.is_some() { c.stood = pipe_status(p) }
+            if refused && c.stood == 200 { c.stood = 406 }
+            if !refused {
                 if !c.sse.feed(p.body.view_of()) { p.done = true }
                 p.body.clear()
                 while c.sse.next() is .Some(e) { texts.push(e.data.clone()) }
@@ -991,13 +993,16 @@ priv fn Client.hear<S>(mut c: Client, mut state: S, on: (mut S, move ClientEvent
         while !c.is_cancelled() {
             if c.link is .Stdio { let _ = c.read_stdio(.None, mut state, on)? } else {
                 let moved = c.tend(.None, mut state, on)?
+                if c.stood == 200 { renewed = false }
                 if c.stood == 401 && c.standing.is_none() && c.oauth.is_some() && !renewed {
                     // A call gets another token.
                     renewed = true
+                    c.prefix = prefix.clone()
                     let _ = c.call_raw("ping", "{}", mut state, on)?
+                    c.prefix = ""
                     c.stood = 0
                     c.stand_at = 0
-                } else if c.stood != 0 && c.standing.is_none() { fail CallError.Http { status: c.stood, body: "" } }
+                } else if c.stood != 0 && c.stood != 200 && c.standing.is_none() { fail CallError.Http { status: c.stood, body: "" } }
                 // Silence is normal here.
                 c.heard = now_ms()
                 c.idle(moved, [])?

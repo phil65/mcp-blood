@@ -214,13 +214,42 @@ priv fn versioned(id: u64, method: str, more: str) -> str {
 
 test "nobody cancels the requests of others" {
     let s = test_server()
-    let h = HttpCore.new(HttpConfig {}, "seed")
+    let h = HttpCore.new(HttpConfig { sse_path: .Some("/sse") }, "seed")
     let a = h.connected()
     let b = h.connected()
     assert over(mut h, mut s, a, versioned(1, "tools/call", "\"name\":\"x\","), .Some("alice")) == ""
     let r = over(mut h, mut s, b, posted("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}"), .Some("bob"))
     assert r.starts_with("HTTP/1.1 202")
+    let c = h.connected()
+    let old = over(mut h, mut s, c, "GET /sse HTTP/1.1\r\nHost: localhost\r\n\r\n", .Some("bob"))
+    let at = old.find("/sse/message") ?? 0
+    let post = posted("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}").replace("POST /mcp", "POST ${cut(old[at..old.len()].clone(), "\n")}")
+    assert over(mut h, mut s, b, post, .Some("bob")).starts_with("HTTP/1.1 202")
     assert s.next_event() is .Some(.Call { req, .. }) && s.is_open(req.key)
+}
+
+test "a client that does not read is made to wait" {
+    let s = test_server()
+    let h = HttpCore.new(HttpConfig {}, "seed")
+    let a = h.connected()
+    let many = "GET /${std.text.join(Vec.filled(200, "x"), "")} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    let block: str = std.text.join(Vec.filled(1000, many), "")
+    let n: u64 = 0
+    while n < 100 && h.received(a, block) {
+        n += 1
+        while h.next_request(a) is .Some(got) { if h.screen(a, got.0) { h.accept(a, got.0, got.1, .None, mut s) } }
+    }
+    assert n < 100 && h.pending(a).len() < 2 * AHEAD
+}
+
+test "a batch runs as a whole or not at all" {
+    let s = test_server()
+    let h = HttpCore.new(HttpConfig {}, "seed")
+    let a = h.connected()
+    let session = opened(mut h, mut s, a, "2025-03-26")
+    let batch = "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"x\"}},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"x\",$META}}]"
+    assert over(mut h, mut s, a, posted(batch, "Mcp-Session-Id: $session\r\n"), .None).starts_with("HTTP/1.1 400")
+    assert s.next_event().is_none()
 }
 
 test "a cancelled request ends its response" {
