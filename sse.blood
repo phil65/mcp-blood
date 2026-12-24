@@ -18,14 +18,16 @@ pub struct SseReader {
     priv scanned: u64
     priv event: str
     priv data: Option<str>
-    /// The ID to resume after, or empty.
+    /// The ID of the event that is being read, if it has one.
+    priv id: Option<str>
+    /// The ID to resume after, or empty: that of the last complete event.
     pub last_id: str
     /// How long to wait before connecting again, if the server said so.
     pub retry_ms: Option<u64>
 }
 
 pub fn SseReader.new() -> SseReader {
-    SseReader { input: std.bytes.Bytes.new(), from: 0, scanned: 0, event: "", data: .None, last_id: "", retry_ms: .None }
+    SseReader { input: std.bytes.Bytes.new(), from: 0, scanned: 0, event: "", data: .None, id: .None, last_id: "", retry_ms: .None }
 }
 
 /// Takes bytes cut anywhere. Gives `false` once a message gets too long.
@@ -63,6 +65,9 @@ pub fn SseReader.next(mut r: SseReader) -> Option<SseMessage> {
         if line == "" {
             let event: str = std.mem.replace(mut r.event, "")
             let data: Option<str> = std.mem.replace(mut r.data, Option.None)
+            // Not sooner: a stream that breaks off inside an event has to send it again.
+            let id: Option<str> = std.mem.replace(mut r.id, Option.None)
+            if move id is .Some(new) { r.last_id = new.clone() }
             if move data is .Some(d) { if d != "" { return .Some(SseMessage { event: move event, data: d.clone() }) } }
             continue
         }
@@ -82,7 +87,7 @@ priv fn SseReader.field(mut r: SseReader, line: str) {
     match name {
         "event" => r.event = value.clone(),
         "data" => r.data = .Some(if r.data is .Some(d) { "$d\n$value" } else { value.clone() }),
-        "id" => r.last_id = value.clone(),
+        "id" => r.id = .Some(value.clone()),
         "retry" => if (try std.num.parse_u64(value)).ok() is .Some(ms) { r.retry_ms = .Some(std.num.min(ms, RETRY_MAX)) },
         _ => {}
     }
