@@ -33,7 +33,11 @@ pub fn StdioCore.received(mut c: StdioCore, bytes: [u8], mut s: Server) {
                     if q.method == "initialize" && s.session_of(key).is_some() { c.session = .Some(key) }
                     keys.push(key)
                 }
-                .Notification(n) => { let _ = s.receive_note(n, c.session) }
+                .Notification(n) => {
+                    let _ = s.receive_note(n, c.session)
+                    // IDs are unique on this one channel, so it can also mean a request without the session.
+                    if n.method == "notifications/cancelled" && c.session.is_some() { let _ = s.receive_note(n, .None) }
+                }
                 .Response(a) => s.receive_response(a, c.session)
             }
         }

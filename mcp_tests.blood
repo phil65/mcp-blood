@@ -39,6 +39,24 @@ test "both eras reach the handler alike" {
     assert event is .Some(.Call { req, call: .CallTool(p) }) && req.version == LATEST && p.name == "y"
 }
 
+test "on stdio, requests of both eras can be cancelled" {
+    let s = test_server()
+    let c = StdioCore.new()
+    c.received("$HELLO", mut s)
+    c.received("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"old\"}}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"new\",$META}}\n", mut s)
+    let keys: Vec<u64> = Vec.new()
+    while s.next_event() is .Some(e) { if e is .Call { req, .. } { keys.push(req.key) } }
+    assert keys.len() == 2
+    let cancel = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":ID}}\n"
+    c.received(cancel.replace("ID", "3"), mut s)
+    assert s.is_open(keys[0]) && !s.is_open(keys[1])
+    assert s.next_event() is .Some(.Cancelled(req)) && req.key == keys[1]
+    c.received(cancel.replace("ID", "2"), mut s)
+    assert !s.is_open(keys[0])
+    assert s.next_event() is .Some(.Cancelled(req)) && req.key == keys[0]
+    assert s.next_event().is_none()
+}
+
 test "broken input is answered" {
     let s = test_server()
     let c = StdioCore.new()
