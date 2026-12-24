@@ -391,6 +391,29 @@ test "nobody cancels the requests of others" {
     assert s.next_event() is .Some(.Call { req, .. }) && s.is_open(req.key)
 }
 
+test "what a header repeats is in the body once" {
+    let tool: Tool = std.json.decode<Tool>("{\"name\":\"x\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"b\":{\"type\":\"integer\",\"x-mcp-header\":\"B\"}}}}}}")?
+    let s = test_server()
+    s.declare_tools([tool])?
+    let h = HttpCore.new(HttpConfig {}, "seed")
+    let a = h.connected()
+    let good = "\"name\":\"x\",\"arguments\":{\"a\":{\"b\":7}},"
+    let head = "Mcp-Name: x\r\nMcp-Param-B: 7\r\n"
+    for more in [
+        "\"name\":\"y\",$good", "$good\"name\":\"y\",", "\"n\\u0061me\":\"y\",$good", "$good\"arguments\":{\"a\":{\"b\":8}},", "$good\"_meta\":{},",
+        good.replace("{\"b\":7}", "{\"b\":7},\"a\":{\"b\":8}"), good.replace("\"b\":7", "\"b\":7,\"b\":8"),
+    ] {
+        let r = over(mut h, mut s, a, versioned(1, "tools/call", more).replace("Mcp-Name: x\r\n", head), .None)
+        assert r.starts_with("HTTP/1.1 400") && r.contains("-32602") && r.contains("more than once")
+        assert s.next_event().is_none()
+    }
+    let meta = META.replace("\"$META_VERSION\":", "\"$META_VERSION\":\"$LATEST\",\"$META_VERSION\":")
+    let odd = posted("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{$good$meta}}", "MCP-Protocol-Version: $LATEST\r\nMcp-Method: tools/call\r\n$head")
+    assert over(mut h, mut s, a, odd, .None).contains("more than once") && s.next_event().is_none()
+    assert over(mut h, mut s, a, versioned(1, "tools/call", good).replace("Mcp-Name: x\r\n", head), .None) == ""
+    assert s.next_event() is .Some(.Call { req, call: .CallTool(p) }) && p.name == "x" && s.is_open(req.key)
+}
+
 test "a client that does not read is made to wait" {
     let s = test_server()
     let h = HttpCore.new(HttpConfig {}, "seed")
