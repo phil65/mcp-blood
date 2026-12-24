@@ -1,4 +1,4 @@
-"""Runs `examples/live_check.blood` over every transport, and against a small server that wants a login.
+"""Runs `examples/live_check.blood` over every transport, and against small servers with a will of their own.
 
     python3 -I tools/live.py [--built]
 
@@ -92,6 +92,37 @@ class Login(BaseHTTPRequestHandler):
                 self.reply(400, {"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "what?"}})
 
 
+# Says nothing before `initialize`. An "old" server takes that; a "slow" one only got around to reading
+# by then, and has the newest revision alone.
+QUIET = """
+import json, sys
+kind, awake = sys.argv[1], False
+for line in sys.stdin:
+    m = json.loads(line)
+    awake = awake or m["method"] == "initialize"
+    if "id" not in m or not awake:
+        continue
+    info = {"name": kind, "version": "1"}
+    results = {
+        "initialize": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": info},
+        "server/discover": {"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}, "resultType": "complete", "ttlMs": 0, "cacheScope": "private"},
+        "tools/list": {"tools": [], "resultType": "complete", "ttlMs": 0, "cacheScope": "private"},
+    }
+    del results["initialize" if kind == "slow" else "server/discover"]
+    got = {"result": results[m["method"]]} if m["method"] in results else {"error": {"code": -32601, "message": "what?"}}
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], **got}), flush=True)
+"""
+
+
+def quiet(kind: str, version: str) -> tuple[str, int, str]:
+    """Connects to a server that ignores the first question."""
+    try:
+        done = subprocess.run([BUILD / "list-tools", sys.executable, "-c", QUIET, kind], capture_output=True, text=True, timeout=60, check=False)
+        return f"quiet {kind}", int(done.returncode != 0 or f"MCP {version}" not in done.stderr), done.stderr
+    except subprocess.TimeoutExpired:
+        return f"quiet {kind}", 1, "  FAIL took too long\n"
+
+
 def free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -142,11 +173,12 @@ def main() -> int:
         # One after the other: Blood stops a build when a newer one starts.
         build("mcp.everything.main", "everything-server")
         build("mcp.live.main", "live-check")
+        build("mcp.list_tools.main", "list-tools")
     runs = [(era, kind, "/mcp" if kind == "http" else "") for era in ("auto", "stateless", "legacy") for kind in ("stdio", "http")]
     # The transport of 2024-11-05 is found after the newer ones fail.
     runs.append(("legacy", "http", "/sse"))
     with ThreadPoolExecutor(8) as pool:
-        jobs = [pool.submit(live, *r) for r in runs] + [pool.submit(login)]
+        jobs = [pool.submit(live, *r) for r in runs] + [pool.submit(login), pool.submit(quiet, "old", "2025-11-25"), pool.submit(quiet, "slow", "2026-07-28")]
         results = [j.result() for j in jobs]
     for name, code, text in results:
         print(f"{name}: {'ok' if code == 0 else 'FAILED'}")
