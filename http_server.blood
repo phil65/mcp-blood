@@ -509,8 +509,9 @@ priv fn HttpCore.session(mut h: HttpCore, slot: u64, r: HttpRequest, principal: 
 }
 
 priv fn takes(r: HttpRequest, kind: str) -> bool {
-    let .Some(accept) = r.header("Accept") else { return true }
-    let a = std.text.ascii_lower_str(accept)
+    let lines = r.all("Accept")
+    if lines.len() == 0 { return true }
+    let a = std.text.ascii_lower_str(std.text.join(lines, ","))
     a.contains(kind) || a.contains("*/*") || a.contains("${kind[0..kind.find("/") ?? 0]}/*")
 }
 
