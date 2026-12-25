@@ -209,8 +209,10 @@ fn log_in(mut c: mcp.Client, mut s: State)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks, http.Tls, http.HostLookup } fails { mcp.CallError } {
     c.connect(mut s, on)?
     check(mut s, "fell back to an older revision", c.version == "2025-06-18", c.version)
-    for _ in 0..6 { let _ = c.list_all_tools(mut s, on)? }
+    let failed: u64 = 0
+    for _ in 0..6 { if (try c.list_all_tools(mut s, on)).is_err() { failed += 1 } }
     check(mut s, "one login, then refreshing", s.logins == 1, "${s.logins} logins")
+    check(mut s, "one call fails while no token can be had", failed == 1, "$failed failed")
     let o: str = if c.oauth is .Some(x) { if x.tokens is .Some(t) { t.refresh_token ?? "" } else { "" } } else { "" }
     check(mut s, "refresh token replaced", o != "" && o != "refresh-1", o)
 }

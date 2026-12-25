@@ -178,15 +178,21 @@ priv fn log_in<S>(mut o: OAuth, url: str, legacy: bool, status: u16, challenge: 
             let form: Vec<(str, str)> = [("grant_type", "refresh_token"), ("refresh_token", refresh.clone()), ("resource", place.resource.clone())]
             let who = client_for(mut o, place, [], local)?
             let r: Result<Tokens, CallError> = try ask_token(mut o, place, place.token, who, form, had, local)
-            if move r is .Ok(fresh) {
-                let next = fresh.clone()
-                if next.refresh_token.is_none() { next.refresh_token = .Some(refresh.clone()) }
-                o.tokens = .Some(move next)
-                return
+            match move r {
+                .Ok(fresh) => {
+                    let next = fresh.clone()
+                    if next.refresh_token.is_none() { next.refresh_token = .Some(refresh.clone()) }
+                    o.tokens = .Some(move next)
+                    return
+                }
+                .Err(e) => {
+                    // Without a word about the refresh token it stays good for the next call.
+                    if !(e is .Unauthorized { .. }) { fail e }
+                    o.tokens = .None
+                }
             }
         }
     }
-    o.tokens = .None
 
     let form: Vec<(str, str)> = Vec.new()
     let used: Option<str> = .None
@@ -220,7 +226,7 @@ priv fn log_in<S>(mut o: OAuth, url: str, legacy: bool, status: u16, challenge: 
     match move r {
         .Ok(t) => o.tokens = .Some(t.clone())
         .Err(e) => {
-            if used is .Some(a) { o.refused = a.clone() }
+            if e is .Unauthorized { .. } && used is .Some(a) { o.refused = a.clone() }
             fail e
         }
     }
@@ -518,7 +524,8 @@ priv fn encode_params(form: Vec<(str, str)>) -> str {
     move out
 }
 
-/// Trades what `form` holds for a token.
+/// Trades what `form` holds for a token. Fails with [[CallError.Unauthorized]] if the server refuses that, and
+/// with something else if it only cannot answer now.
 priv fn ask_token(mut o: OAuth, place: Place, to: str, who: Registration, form: Vec<(str, str)>, scopes: Vec<str>, local: Reach) -> Tokens
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup } fails { CallError } {
     let headers: Vec<(str, str)> = [("Content-Type", "application/x-www-form-urlencoded")]
@@ -551,7 +558,8 @@ priv fn ask_token(mut o: OAuth, place: Place, to: str, who: Registration, form: 
                 nonce = a.nonce.clone()
                 continue
             }
-            fail denied("no token from ${place.issuer}: ${problem(a)}")
+            let why = "no token from ${place.issuer}: ${problem(a)}"
+            fail if a.status >= 500 || a.status == 429 { CallError.Network(why) } else { denied(why) }
         }
         let .Some(token) = json_text(a.body, "access_token") else { fail denied("no token from ${place.issuer}") }
         let bound = std.text.ascii_lower_str(json_text(a.body, "token_type") ?? "bearer") == "dpop"

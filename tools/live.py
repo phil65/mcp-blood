@@ -25,9 +25,10 @@ BUILD = ROOT / "build"
 
 
 class Login(BaseHTTPRequestHandler):
-    """An MCP server of 2025-06-18 and its authorization server in one. A token is good for two calls."""
+    """An MCP server of 2025-06-18 and its authorization server in one. A token is good for two calls, and the
+    second time the client wants to refresh it, the server is busy."""
 
-    state: dict = {"uses": 0, "issued": 0, "challenge": "", "codes": 0}
+    state: dict = {"uses": 0, "issued": 0, "challenge": "", "codes": 0, "busy": 1}
 
     def log_message(self, *_args: object) -> None:
         pass
@@ -73,6 +74,10 @@ class Login(BaseHTTPRequestHandler):
                 q["grant_type"] == "refresh_token" and q["refresh_token"] == f"refresh-{s['issued']}")
             if not good or q["resource"] != f"{self.base}/mcp" or q["client_id"] != "me":
                 self.reply(400, {"error": "invalid_grant"})
+                return
+            if s["issued"] == 2 and s["busy"]:
+                s["busy"] -= 1
+                self.reply(503)
                 return
             s["issued"] += 1
             s["uses"] = 0
