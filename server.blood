@@ -432,6 +432,9 @@ pub fn Server.end_subscriptions(mut s: Server) {
     }
 }
 
+/// Whether requests wait for their answer, or subscriptions run.
+pub fn Server.busy(s: Server) -> bool { s.active.len() > 0 }
+
 pub fn Server.session_count(s: Server) -> u64 { s.sessions.len() }
 
 /// Finds a session by the name HTTP clients use.

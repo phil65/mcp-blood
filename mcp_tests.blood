@@ -57,6 +57,21 @@ test "on stdio, requests of both eras can be cancelled" {
     assert s.next_event().is_none()
 }
 
+test "a server is busy until every request has its answer" {
+    let s = test_server()
+    let c = StdioCore.new()
+    for id in [1u64, 2] { c.received("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"x\",$META}}\n", mut s) }
+    c.received("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"subscriptions/listen\",\"params\":{\"notifications\":{},$META}}\n", mut s)
+    let keys: Vec<u64> = Vec.new()
+    while s.next_event() is .Some(e) { if e is .Call { req, .. } { keys.push(req.key) } }
+    assert keys.len() == 2
+    s.end_subscriptions()
+    s.reply(keys[1], text_result("done"))
+    assert s.busy()
+    s.reply(keys[0], text_result("done"))
+    assert !s.busy()
+}
+
 test "broken input is answered" {
     let s = test_server()
     let c = StdioCore.new()
