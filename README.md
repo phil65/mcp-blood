@@ -80,7 +80,7 @@ build/list-tools uvx mcp-server-time
 ### Logging in
 
 Set `client.oauth = .Some(mcp.OAuth.new(config))`. When the server wants a token, the handler gets
-`.Authorize { url }`: open it in a browser, wait with `mcp.await_redirect(redirect_uri, timeout_ms)` and answer
+`.Authorize { url }`: open it in a browser, wait with `mcp.await_redirect(redirect_uri, timeout_ms, url)` and answer
 `.Redirected(url)`. Keep `tokens`, `registrations` and `dpop_key` of the `OAuth` value to stay logged in.
 
 Covered: discovery, client ID metadata documents, dynamic registration, PKCE, refresh, step-up, DPoP, client

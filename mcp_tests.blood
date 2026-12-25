@@ -290,6 +290,14 @@ test "a redirect is awaited at the address it names" {
     }
 }
 
+test "only the answer to this login ends the wait for it" {
+    assert query_of("https://a.example/authorize?state=s%20t&x=1#f") == "state=s%20t&x=1" && query_of("http://127.0.0.1/callback") == ""
+    let ticket = query_value(query_of("https://a.example/authorize?x=1&state=s%20t"), "state")
+    assert is_answer("code=c&state=s+t", ticket) && is_answer("state=s%20t&error=access_denied", ticket)
+    for q in ["", "x=1", "code=c", "state=s+t", "code=c&state=other", "error=e&state="] { assert !is_answer(q, ticket) }
+    assert is_answer("code=c&state=any", .None) && !is_answer("code=c", .None) && !is_answer("state=any", .None)
+}
+
 test "a DER signature becomes 64 bytes" {
     // r has a leading zero, s is short.
     let der: Vec<u8> = [0x30, 0x26, 0x02, 0x21, 0x00]
