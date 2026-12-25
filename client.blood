@@ -493,7 +493,13 @@ pub fn Client.await_task<S>(mut c: Client, id: str, mut state: S, on: (mut S, mo
             }
         }
         let pause = std.num.min(std.num.max(task.poll_interval_ms ?? 1000, 50), 60_000)
-        std.sys.Clock.sleep(std.time.Duration { ns: pause * 1_000_000 })
+        // Between two calls the server need not say anything.
+        while pause > 0 {
+            if c.is_cancelled() { fail CallError.Stopped }
+            let step = std.num.min(pause, LOOK_MS.to_i64())
+            std.sys.Clock.sleep(std.time.Duration { ns: step * 1_000_000 })
+            pause -= step
+        }
         if c.is_cancelled() { fail CallError.Stopped }
         continue
     }

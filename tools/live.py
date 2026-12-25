@@ -115,6 +115,7 @@ for line in sys.stdin:
 
 
 # Accepts a subscription and has nothing to say for a while. Ends one without a filter.
+# Its task takes long, and may be looked at once a minute.
 SLOW = """
 import json, sys, time
 def say(**m):
@@ -131,6 +132,8 @@ for line in sys.stdin:
             say(method="notifications/tools/list_changed", params={"_meta": meta})
         else:
             say(method="notifications/cancelled", params={"requestId": m["id"]})
+    elif m["method"] == "tasks/get":
+        say(id=m["id"], result={"taskId": "t", "status": "working", "createdAt": "", "lastUpdatedAt": "", "ttlMs": None, "pollIntervalMs": 60000, "resultType": "complete"})
 """
 
 

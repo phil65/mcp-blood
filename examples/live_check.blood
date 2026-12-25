@@ -232,6 +232,19 @@ fn wait_for(mut c: mcp.Client, mut s: State)
         .Nothing
     })
     check(mut s, "the server ends a subscription", ended.is_ok() && count(s, "cancelled") == 0, if ended is .Err(e) { "$e" } else { "told the handler" })
+    let stopper = std.tasks.CancelSource.new()
+    c.stop_on(stopper)
+    let waited: Result<mcp.DetailedTask, mcp.CallError> = scope {
+        let t = fork {
+            let _ = try std.tasks.sleep(std.time.millis(300))
+            stopper.cancel()
+        }
+        let r: Result<mcp.DetailedTask, mcp.CallError> = try c.await_task("t", mut s, on)
+        t.join_ok()
+        r
+    }
+    std.tasks.CancelSource.close(move stopper)
+    check(mut s, "waiting for a task can be stopped", waited is .Err(.Stopped), if waited is .Err(e) { "$e" } else { "no failure" })
 }
 
 pub fn main() -> u8 {
