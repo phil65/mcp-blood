@@ -286,6 +286,24 @@ test "an answer to HEAD has no body" {
     assert over(mut h, mut s, a, "broken\r\n\r\n", .None).ends_with("\r\n\r\nBad Request")
 }
 
+test "a listener that fails is left alone for a moment" {
+    provide { std.sys.Host } {
+        let h = HttpCore.new(HttpConfig {}, "seed")
+        let fds = Vec.new_linear<Option<std.os.Fd>>()
+        defer close_all(move fds)
+        let writing: Vec<bool> = Vec.new()
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        // No descriptor at all fails like a process that has none left.
+        let listener = std.os.from_raw(-1)
+        let from = std.sys.Clock.now()
+        accept_all(listener, mut h, mut fds, mut writing, mut poller)
+        let took = std.sys.Clock.now() - from
+        let _ = std.os.into_raw(move listener)
+        assert took >= 20_000_000 && h.open_count() == 0
+    }
+}
+
 test "a batch runs as a whole or not at all" {
     let s = test_server()
     let h = HttpCore.new(HttpConfig {}, "seed")

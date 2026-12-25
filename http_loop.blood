@@ -103,10 +103,14 @@ priv fn serve_one<S>(slot: u64, mut h: HttpCore, mut server: Server, mut state: 
 }
 
 priv fn accept_all(listener: std.os.Fd, mut h: HttpCore, mut fds: Vec<Option<std.os.Fd>>, mut writing: Vec<bool>, mut poller: std.sys.Poller)
-    needs { std.sys.Net, std.sys.Poll } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     for _ in 0..256 {
         match (try std.sys.Net.accept_nonblocking(listener)) {
-            .Err(_) => return
+            .Err(e) => {
+                // Without a free descriptor, for example, the listener stays ready, so do not spin.
+                if !waits(e) { std.time.sleep(std.time.millis(20)) }
+                return
+            }
             .Ok(fd) => {
                 if h.open_count() >= h.config.max_connections {
                     std.sys.Net.close_quiet(move fd)
