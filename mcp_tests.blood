@@ -118,7 +118,7 @@ test "an event counts as received once it is complete" {
 
 priv fn body_of(raw: str, step: u64) -> str needs { std.sys.Net } {
     provide { http.TlsNone } {
-        let p = new_pipe(-1, .None, .None)
+        let p = new_pipe(-1, .None, .None, std.bytes.Bytes.new())
         let b = std.bytes.of_str(raw)
         let at: u64 = 0
         let bad = false
@@ -176,6 +176,47 @@ test "a result of a type nobody has agreed on is no result" {
         let other = script.replace("MORE", ",\"resultType\":\"_other\"")
         assert asked(other, .None)? is .Err(.Malformed(_)) && asked(other, .Some(TASKS_EXTENSION.clone()))? is .Err(.Malformed(_))
         assert asked(other, .Some("com.example/other"))?.is_ok()
+    }
+}
+
+/// Parameters that no pipe or socket takes at once.
+priv fn bulky(n: u64) -> str { "{\"x\":\"${std.text.join(Vec.filled(n / 10, "0123456789"), "")}\"}" }
+
+priv fn hasty() -> ClientConfig { ClientConfig { info: Implementation { name: "c", version: "1" }, capabilities: ClientCapabilities {}, timeout_ms: 300 } }
+
+@timeout(ms: 60_000)
+test "a program that does not read holds nobody up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let dir = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        // It reads once this file is there, and answers the second request if the first was cancelled.
+        let go = dir.join("go")?
+        let script = "until [ -e \"$$0\" ]; do sleep 0.05; done; while read -r line; do case $$line in *notifications/cancelled*) id=2;; *'\"last\"}}') echo '{\"jsonrpc\":\"2.0\",\"id\":'$$id',\"result\":{}}';; esac; done"
+        let c = Client.stdio(std.sys.argv_command(["sh", "-c", script, go.clone()]), hasty())?
+        defer Client.close(move c)
+        c.version = LATEST.clone()
+        let none = ()
+        let stuck: Result<str, CallError> = try c.call_raw("tools/call", bulky(300_000), mut none, { _, move _e => Reply.Nothing })
+        assert stuck is .Err(.TimedOut)
+        std.sys.write_text(go, "")?
+        c.config.timeout_ms = 30_000
+        // The rest of the first message and the cancellation go out before it.
+        let after: Result<str, CallError> = try c.call_raw("tools/call", "{\"name\":\"last\"}", mut none, { _, move _e => Reply.Nothing })
+        assert after is .Ok(_)
+    }
+}
+
+@timeout(ms: 60_000)
+test "an HTTP server that does not read holds nobody up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let c = Client.http("http://127.0.0.1:${std.sys.Net.local_port(listener)?}/mcp", hasty())
+        defer Client.close(move c)
+        c.version = LATEST.clone()
+        let none = ()
+        let r: Result<str, CallError> = try c.call_raw("tools/call", bulky(30_000_000), mut none, { _, move _e => Reply.Nothing })
+        assert r is .Err(.TimedOut)
     }
 }
 

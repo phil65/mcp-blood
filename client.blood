@@ -129,6 +129,8 @@ pub struct Client {
     /// The server on stdio, and what it said.
     priv child: Option<std.sys.IoChild>
     priv input: Lines
+    /// What it still has to take: a message that has begun must go out whole, also when its call has ended.
+    priv output: std.bytes.Bytes
     /// The stream for what belongs to no request, in revisions up to 2025-11-25; see
     /// [[Client.tend]].
     priv standing: Option<Pipe>
@@ -158,7 +160,7 @@ pub struct Client {
 priv fn new_client(config: ClientConfig, link: Link, move child: Option<std.sys.IoChild>, url: str) -> Client {
     Client {
         config: config.clone(), version: "", server: .None, capabilities: ServerCapabilities {}, instructions: .None, oauth: .None, cancel: .None,
-        link, child: move child, input: Lines.new(), standing: .None, sse: SseReader.new(), stand_at: 0, stood: 0, quiet: false, heard: 0, early: .None, url: url.clone(), endpoint: "", session: .None, prefix: "", next: 1, shares: 0, params: std.Map.new<str, Vec<ParamHeader>>(),
+        link, child: move child, input: Lines.new(), output: std.bytes.Bytes.new(), standing: .None, sse: SseReader.new(), stand_at: 0, stood: 0, quiet: false, heard: 0, early: .None, url: url.clone(), endpoint: "", session: .None, prefix: "", next: 1, shares: 0, params: std.Map.new<str, Vec<ParamHeader>>(),
     }
 }
 
@@ -537,6 +539,7 @@ priv fn Client.learn_tools(mut c: Client, result: str) -> str {
 /// Sends a notification.
 pub fn Client.notify<T: std.Json>(mut c: Client, method: str, params: T)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Tls, http.HostLookup } fails { CallError } {
+    c.heard = now_ms()
     c.post_note(encode_note(method, std.json.encode(params)))?
 }
 
@@ -617,7 +620,13 @@ priv fn Client.exchange<S>(mut c: Client, method: str, params: str, mut state: S
         .Err(e) => {
             // On HTTP, closing the response is what cancels a request since 2026-07-28.
             let tell = (e is .Stopped || e is .TimedOut) && method != "initialize" && (c.is_legacy() || c.link is .Stdio)
-            if tell { let _ = try c.notify("notifications/cancelled", CancelledNotificationParams { request_id: .Some(id.clone()) }) }
+            if tell {
+                // Not with `notify`, which would wait for a server that does not read a second time.
+                let note = encode_note("notifications/cancelled", std.json.encode(CancelledNotificationParams { request_id: .Some(id.clone()) }))
+                let told: Result<(), CallError> = try c.post_note(note)
+                // Behind a request that is only half out, it goes out with the next message.
+                if told.is_err() && c.output.len() > 0 { c.output.push_str("$note\n") }
+            }
             fail e
         }
     }
@@ -651,8 +660,8 @@ priv fn Client.send<S>(mut c: Client, id: jsonrpc.Id, method: str, params: str, 
             }
         }
         .Stdio => {
-            c.write(text, mut state, on)?
             c.heard = now_ms()
+            c.write(text, mut state, on)?
             loop {
                 let moved = c.read_stdio(.Some(id.clone()), mut state, on)?
                 if c.early is .Some(o) { return o.clone() }
@@ -698,17 +707,58 @@ priv fn Client.post<S>(mut c: Client, to: str, text: str, mut state: S, on: (mut
 
 // --- Stdio --------------------------------------------------------------------------------------
 
-priv fn Client.write_stdio(mut c: Client, text: str) fails { CallError } {
-    let held: Option<std.sys.IoChild> = move c.child
-    let ok = false
-    match move held {
-        .Some(child) => {
-            ok = (try child.write_all("${one_line(text)}\n")).is_ok()
-            c.child = .Some(move child)
-        }
-        .None => c.child = .None
+priv fn Client.write_stdio(mut c: Client, text: str) needs { std.sys.Clock, std.tasks.Tasks } fails { CallError } {
+    let before = c.output.len()
+    c.output.push_str(one_line(text))
+    c.output.push_byte('\n')
+    let size = c.output.len() - before
+    let at: u64 = 0
+    let sent: Result<(), CallError> = try c.write_out(mut at)
+    c.output.consume(at)
+    if move sent is .Err(e) {
+        // The server never sees what has not begun.
+        if c.output.len() >= size { c.output.truncate(c.output.len() - size) }
+        fail e
     }
-    if !ok { fail CallError.Closed }
+}
+
+/// Writes until the server has taken everything; `at` counts how much that is. It may only go on after somebody has
+/// read what it says.
+priv fn Client.write_out(mut c: Client, mut at: u64) needs { std.sys.Clock, std.tasks.Tasks } fails { CallError } {
+    // How long to look for its messages when it takes nothing. Room in the pipe does not end that.
+    let pause: u64 = 1
+    while at < c.output.len() {
+        let n: u64 = 0
+        let open = false
+        let chunk = std.bytes.Bytes.new()
+        let held: Option<std.sys.IoChild> = move c.child
+        match move held {
+            .Some(child) => {
+                let wrote: Result<u64, std.sys.IoError> = try child.write_some(c.output.view_of()[at..c.output.len()])
+                match move wrote {
+                    .Ok(k) => {
+                        n = k
+                        open = true
+                    }
+                    .Err(e) => if e.kind is .WouldBlock {
+                        open = try { child.read_stdout_within(mut chunk, pause * 1_000_000)? > 0 } catch { x => x.kind is .TimedOut || x.kind is .WouldBlock }
+                    }
+                }
+                c.child = .Some(move child)
+            }
+            .None => c.child = .None
+        }
+        if !open { fail CallError.Closed }
+        at += n
+        c.input.feed(chunk.view_of())
+        if n > 0 || chunk.len() > 0 {
+            c.heard = now_ms()
+            pause = 1
+        } else {
+            c.check_time()?
+            pause = std.num.min(2 * pause, LOOK_MS)
+        }
+    }
 }
 
 /// Waits a moment for messages and handles them.
@@ -737,7 +787,11 @@ priv fn Client.handle<S>(mut c: Client, raw: [u8], id: Option<jsonrpc.Id>, mut s
     for m in parse(raw).messages {
         match react(m, id, mut state, on) {
             .Go => {}
-            .Send(text) => c.write(text, mut state, on)?
+            .Send(text) => {
+                // The handler may have taken its time.
+                c.heard = now_ms()
+                c.write(text, mut state, on)?
+            }
             .Stop => fail CallError.Stopped
             .Answer(o) => if c.early.is_none() { c.early = .Some(o.clone()) }
         }
@@ -761,12 +815,12 @@ priv fn Client.look(c: Client) -> u64 needs { std.sys.Clock } {
 }
 
 /// Waits for more, unless something just came.
-priv fn Client.idle(mut c: Client, moved: bool, raws: [i32]) needs { std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { CallError } {
+priv fn Client.idle(mut c: Client, moved: bool, raws: [i32], full: Option<i32> = .None) needs { std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { CallError } {
     if moved { c.heard = now_ms() } else {
         c.check_time()?
         let all = raws.to_vec()
         if c.standing is .Some(p) { if !c.quiet { all.push(p.raw) } }
-        let _ = wait_any(all, c.look())
+        let _ = wait_any(all, c.look(), full)
     }
 }
 
@@ -865,7 +919,7 @@ priv fn Client.open<S>(mut c: Client, verb: http.Method, url: str, body: Option<
                 let moved = pull(mut p)?
                 if p.head.is_none() {
                     let more = c.tend(id, mut state, on)?
-                    c.idle(moved || more, [p.raw])?
+                    c.idle(moved || more, [p.raw], full(p))?
                 }
             }
         }
@@ -904,7 +958,7 @@ priv fn Client.more<S>(mut c: Client, mut p: Pipe, id: Option<jsonrpc.Id>, mut s
         let moved = pull(mut p)?
         if p.body.len() == 0 && !p.done {
             let more = c.tend(id, mut state, on)?
-            c.idle(moved || more, [p.raw])?
+            c.idle(moved || more, [p.raw], full(p))?
         } else { c.heard = now_ms() }
         continue
     }
