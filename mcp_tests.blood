@@ -167,6 +167,13 @@ test "where secrets may go" {
     assert !is_local("http://localhost.evil.example/") && !is_local("http://evil.example/?u=://localhost:") && !is_local("http://localhost:1@evil.example/")
 }
 
+test "a redirect is awaited at the address it names" {
+    assert is_loopback(loopback("http://[::1]:8976", 8976)) && loopback("http://[::1]:8976", 8976) is .V6 { port, .. } && port == 8976
+    for origin in ["http://127.0.0.1:8976", "http://localhost:8976"] {
+        assert is_loopback(loopback(origin, 8976)) && loopback(origin, 8976) is .V4 { port, .. } && port == 8976
+    }
+}
+
 test "a DER signature becomes 64 bytes" {
     // r has a leading zero, s is short.
     let der: Vec<u8> = [0x30, 0x26, 0x02, 0x21, 0x00]
