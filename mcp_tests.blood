@@ -103,6 +103,19 @@ test "events may arrive cut anywhere" (seed: u64) {
     assert r.last_id == "2" && r.retry_ms is .Some(50)
 }
 
+test "an event counts as received once it is complete" {
+    let r = SseReader.new()
+    assert r.feed("id: 1\ndata: a\n\nid: 2\ndata: b")
+    assert r.next() is .Some(m) && m.data == "a"
+    assert r.next().is_none() && r.last_id == "1"
+    assert r.feed("\n\ndata: c\n\nid: 3\n\nid\n")
+    assert r.next() is .Some(m) && m.data == "b" && r.last_id == "2"
+    assert r.next() is .Some(m) && m.data == "c" && r.last_id == "2"
+    // Without data it is no message, but it has arrived.
+    assert r.next().is_none() && r.last_id == "3"
+    assert r.feed("\n") && r.next().is_none() && r.last_id == ""
+}
+
 priv fn body_of(raw: str, step: u64) -> str needs { std.sys.Net } {
     provide { http.TlsNone } {
         let p = new_pipe(-1, .None, .None)
