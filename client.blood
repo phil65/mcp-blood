@@ -333,7 +333,7 @@ priv fn Client.initialize<S>(mut c: Client, mut state: S, on: (mut S, move Clien
         .Err(e) => {
             // The way to a server of 2024-11-05.
             let old = c.link is .Http && e is .Http { status, .. } && (status == 400 || status == 404 || status == 405)
-            if !old || !c.open_old()? { fail e }
+            if !old || !c.open_old(mut state, on)? { fail e }
             c.call(request, mut state, on)?
         }
     }
@@ -1047,11 +1047,10 @@ priv fn Client.hear<S>(mut c: Client, mut state: S, on: (mut S, move ClientEvent
 
 /// Tries the transport of 2024-11-05, where everything the server says comes on the standing
 /// stream: `false` if the server does not have it either.
-priv fn Client.open_old(mut c: Client) -> bool
+priv fn Client.open_old<S>(mut c: Client, mut state: S, on: (mut S, move ClientEvent) -> Reply) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Tls, http.HostLookup } fails { CallError } {
-    let none = ()
     c.quiet = true
-    let opened: Result<Pipe, CallError> = try c.open(.Get, c.url.clone(), .None, [], .None, mut none, { _, move _e => Reply.Nothing })
+    let opened: Result<Pipe, CallError> = try c.open(.Get, c.url.clone(), .None, [], .None, mut state, on)
     c.quiet = false
     let p = match move opened {
         .Ok(p) => move p
