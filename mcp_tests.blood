@@ -454,6 +454,34 @@ test "a long answer is no reason to hang up, a pile of them is" {
     assert n == 4
 }
 
+test "answered streams are kept, but not without limit" {
+    let s = test_server()
+    let h = HttpCore.new(HttpConfig {}, "seed")
+    let a = h.connected()
+    let head = "Mcp-Session-Id: ${opened(mut h, mut s, a, "2025-06-18")}\r\n"
+    let long = std.text.join(Vec.filled(KEPT / 4096, std.text.join(Vec.filled(64, "0123456789abcdef"), "")), "")
+    let ids: Vec<str> = Vec.new()
+    for n in 0..8 {
+        h.set_time(n)
+        let _ = over(mut h, mut s, a, posted("{\"jsonrpc\":\"2.0\",\"id\":$n,\"method\":\"tools/call\",\"params\":{\"name\":\"x\",\"_meta\":{\"progressToken\":1}}}", head), .None)
+        let .Some(.Call { req, .. }) = s.next_event() else { continue }
+        s.progress(req.key, 1.0)
+        h.route(mut s)
+        let first = out_of(mut h, a)
+        ids.push(cut(first[(first.find("id: ") ?? 0) + 4..first.len()].clone(), "\n"))
+        s.reply(req.key, text_result(long))
+        h.route(mut s)
+        let _ = h.wrote(a, h.pending(a).len())
+        assert h.tick(n, mut s).len() == 0
+    }
+    // Each is a quarter of what is kept, and a little more.
+    for i in 0..ids.len() {
+        let r = over(mut h, mut s, a, "GET /mcp HTTP/1.1\r\nHost: localhost\r\n${head}Last-Event-ID: ${ids[i]}\r\n\r\n", .None)
+        assert r.starts_with(if i < 5 { "HTTP/1.1 400" } else { "HTTP/1.1 200" }) && (i < 5 || r.len() > long.len())
+    }
+    assert ids.len() == 8
+}
+
 test "an answer to HEAD has no body" {
     let s = test_server()
     let h = HttpCore.new(HttpConfig {}, "seed")

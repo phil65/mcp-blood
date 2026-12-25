@@ -135,6 +135,8 @@ priv struct Stream {
     /// Events that can be sent again; the first one has the number `first`.
     log: Vec<str>
     first: u64
+    /// The length of all these.
+    size: u64
     /// Events before this number have been sent.
     delivered: u64
     done: bool
@@ -159,6 +161,8 @@ pub fn HttpCore.new(config: HttpConfig, seed: [u8]) -> HttpCore {
 
 /// How many events a stream keeps for clients that come back.
 const LOG: u64 = 1000
+/// How many bytes of answered streams are kept for them. The latest one stays in any case.
+const KEPT: u64 = 67_108_864
 /// A client that reads so slowly that this much piles up behind what it has not read is cut off. A single answer may
 /// be longer.
 const BACKLOG: u64 = 67_108_864
@@ -400,6 +404,7 @@ pub fn HttpCore.tick(mut h: HttpCore, now: u64, mut s: Server) -> Vec<u64> {
         // A client that comes back needs an answered stream a little longer.
         if t.conn.is_none() && t.done && (!t.resumable || idle > 300_000) { let _ = try h.streams.remove(i) } else { i += 1 }
     }
+    while h.surplus() is .Some(i) { let _ = try h.streams.remove(i) }
     let old: Vec<u64> = Vec.new()
     for id in h.used.keys_view() {
         let last: u64 = h.used.get_cloned(id) ?? now
@@ -407,6 +412,20 @@ pub fn HttpCore.tick(mut h: HttpCore, now: u64, mut s: Server) -> Vec<u64> {
     }
     for id in old { h.forget(id, mut s) }
     move close
+}
+
+/// The oldest answered stream, if they take up too much together.
+priv fn HttpCore.surplus(h: HttpCore) -> Option<u64> {
+    let size: u64 = 0
+    let n: u64 = 0
+    let oldest: Option<u64> = .None
+    for i in 0..h.streams.len() {
+        if h.streams[i].conn.is_some() || !h.streams[i].done { continue }
+        size += h.streams[i].size
+        n += 1
+        if !(oldest is .Some(o) && h.streams[o].at <= h.streams[i].at) { oldest = .Some(i) }
+    }
+    if size > KEPT && n > 1 { oldest } else { .None }
 }
 
 priv fn HttpCore.is_connected(h: HttpCore, session: u64) -> bool {
@@ -622,7 +641,7 @@ priv fn HttpCore.open_stream(mut h: HttpCore, kind: StreamKind, session: Option<
     h.next += 1
     h.streams.push(Stream {
         name, kind: kind.clone(), token: "", owner: .None, session, conn: .None, keys: Vec.new(), started: false, primed: false, resumable: false, batch: false,
-        answers: Vec.new(), log: Vec.new(), first: 0, delivered: 0, done: false, at: h.now,
+        answers: Vec.new(), log: Vec.new(), first: 0, size: 0, delivered: 0, done: false, at: h.now,
     })
     name
 }
@@ -776,11 +795,13 @@ priv fn HttpCore.emit(mut h: HttpCore, i: u64, text: str) {
     }
     let n = h.streams[i].first + h.streams[i].log.len()
     h.streams[i].log.push(text.clone())
+    h.streams[i].size += text.len()
     if h.streams[i].conn is .Some(slot) {
         h.chunk(slot, event_text(h.streams[i].name, n, text))
         h.streams[i].delivered = n + 1
     }
     if h.streams[i].log.len() > LOG {
+        h.streams[i].size -= h.streams[i].log[0].len()
         let _ = try h.streams[i].log.remove(0)
         h.streams[i].first += 1
     }
