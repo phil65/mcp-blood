@@ -13,6 +13,7 @@ import base64
 import hashlib
 import json
 from pathlib import Path
+from queue import Queue
 import socket
 import subprocess
 import sys
@@ -22,12 +23,14 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
+LOGINS = threading.Lock()
 
 
 class Login(BaseHTTPRequestHandler):
-    """An MCP server of 2025-06-18 and its authorization server in one. A token is good for two calls."""
+    """An MCP server of 2025-06-18 and its authorization server in one. A token is good for two calls, and the
+    second time the client wants to refresh it, the server is busy. The fourth time it has forgotten the client."""
 
-    state: dict = {"uses": 0, "issued": 0, "challenge": "", "codes": 0}
+    state: dict = {"uses": 0, "issued": 0, "challenge": "", "codes": 0, "busy": 1, "clients": 0}
 
     def log_message(self, *_args: object) -> None:
         pass
@@ -65,14 +68,22 @@ class Login(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers["Content-Length"])).decode()
         s = self.state
         if self.path == "/register":
-            self.reply(201, {"client_id": "me", **json.loads(body)})
+            s["clients"] += 1
+            self.reply(201, {"client_id": f"client-{s['clients']}", **json.loads(body)})
         elif self.path == "/token":
             q = {k: v[0] for k, v in parse_qs(body).items()}
+            if q["client_id"] != ("client-2" if s["issued"] >= 4 else "client-1"):
+                self.reply(401, {"error": "invalid_client"})
+                return
             verifier = base64.urlsafe_b64encode(hashlib.sha256(q.get("code_verifier", "").encode()).digest()).decode().rstrip("=")
             good = (q["grant_type"] == "authorization_code" and q["code"] == "c o+d/e" and verifier == s["challenge"]) or (
                 q["grant_type"] == "refresh_token" and q["refresh_token"] == f"refresh-{s['issued']}")
-            if not good or q["resource"] != f"{self.base}/mcp" or q["client_id"] != "me":
+            if not good or q["resource"] != f"{self.base}/mcp":
                 self.reply(400, {"error": "invalid_grant"})
+                return
+            if s["issued"] == 2 and s["busy"]:
+                s["busy"] -= 1
+                self.reply(503)
                 return
             s["issued"] += 1
             s["uses"] = 0
@@ -80,16 +91,50 @@ class Login(BaseHTTPRequestHandler):
         elif self.headers.get("Authorization") != f"Bearer token-{s['issued']}" or s["uses"] >= 2:
             self.reply(401, None, WWW_Authenticate='Basic realm="a, b", Bearer realm="mcp"')
         else:
-            m = json.loads(body)
             s["uses"] += 1
-            if "id" not in m:
-                self.reply(202)
-            elif m["method"] == "initialize":
-                self.reply(200, {"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "login", "version": "1"}}})
-            elif m["method"] == "tools/list":
-                self.reply(200, {"jsonrpc": "2.0", "id": m["id"], "result": {"tools": []}})
-            else:
-                self.reply(400, {"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "what?"}})
+            self.answer(json.loads(body))
+
+    def answer(self, m: dict) -> None:
+        if "id" not in m:
+            self.reply(202)
+        elif m["method"] == "initialize":
+            self.reply(200, {"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "login", "version": "1"}}})
+        elif m["method"] == "tools/list":
+            self.reply(200, {"jsonrpc": "2.0", "id": m["id"], "result": {"tools": []}})
+        else:
+            self.reply(400, {"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "what?"}})
+
+
+class OldLogin(Login):
+    """The same with the transport of 2024-11-05: asks for the login when the client opens the stream."""
+
+    state: dict = {**Login.state, "messages": Queue()}
+
+    def do_GET(self) -> None:
+        if self.path != "/mcp":
+            super().do_GET()
+        elif self.headers.get("Authorization") != f"Bearer token-{self.state['issued']}":
+            self.reply(401, None, WWW_Authenticate='Bearer realm="mcp"')
+        else:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b"event: endpoint\ndata: /message\n\n")
+            while m := self.state["messages"].get():
+                self.wfile.write(f"data: {json.dumps(m)}\n\n".encode())
+
+    def do_POST(self) -> None:
+        if self.path == "/mcp":
+            self.reply(405)
+        else:
+            super().do_POST()
+
+    def answer(self, m: dict) -> None:
+        if m["method"] == "initialize":
+            self.state["messages"].put({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "login", "version": "1"}}})
+        elif "id" in m:
+            self.state["messages"].put({"jsonrpc": "2.0", "id": m["id"], "result": {"tools": []}})
+        self.reply(202)
 
 
 # Says nothing before `initialize`. An "old" server takes that; a "slow" one only got around to reading
@@ -158,13 +203,15 @@ def live(era: str, kind: str, path: str) -> tuple[str, int, str]:
             server.wait()
 
 
-def login() -> tuple[str, int, str]:
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Login)
+def login(name: str, handler: type[Login]) -> tuple[str, int, str]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    done = subprocess.run([BUILD / "live-check", "login", "http", f"http://127.0.0.1:{server.server_address[1]}/mcp"],
-                          capture_output=True, text=True, timeout=60, check=False)
+    # Every login comes back to the same port.
+    with LOGINS:
+        done = subprocess.run([BUILD / "live-check", "login", "http", f"http://127.0.0.1:{server.server_address[1]}/mcp"],
+                              capture_output=True, text=True, timeout=60, check=False)
     server.shutdown()
-    return "login", done.returncode, done.stdout + done.stderr
+    return name, done.returncode, done.stdout + done.stderr
 
 
 def main() -> int:
@@ -178,7 +225,7 @@ def main() -> int:
     # The transport of 2024-11-05 is found after the newer ones fail.
     runs.append(("legacy", "http", "/sse"))
     with ThreadPoolExecutor(8) as pool:
-        jobs = [pool.submit(live, *r) for r in runs] + [pool.submit(login), pool.submit(quiet, "old", "2025-11-25"), pool.submit(quiet, "slow", "2026-07-28")]
+        jobs = [pool.submit(live, *r) for r in runs] + [pool.submit(login, "login", Login), pool.submit(login, "login 2024-11-05", OldLogin), pool.submit(quiet, "old", "2025-11-25"), pool.submit(quiet, "slow", "2026-07-28")]
         results = [j.result() for j in jobs]
     for name, code, text in results:
         print(f"{name}: {'ok' if code == 0 else 'FAILED'}")
