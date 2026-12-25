@@ -113,6 +113,15 @@ priv enum Link {
     Old
 }
 
+/// How far [[Client.listen]] is with a server of 2026-07-28.
+@derive(std.Eq, Copy)
+priv enum Listening {
+    Off
+    Asked
+    /// The server has accepted the subscription, and may stay silent from here on.
+    Accepted
+}
+
 pub struct Client {
     pub config: ClientConfig
     /// The revision both speak, or empty before [[Client.connect]].
@@ -141,6 +150,7 @@ pub struct Client {
     priv quiet: bool
     /// When the server last gave a sign of life, in ms.
     priv heard: u64
+    priv listening: Listening
     /// The answer to the request that runs, wherever it came.
     priv early: Option<jsonrpc.Outcome>
     priv url: str
@@ -158,7 +168,7 @@ pub struct Client {
 priv fn new_client(config: ClientConfig, link: Link, move child: Option<std.sys.IoChild>, url: str) -> Client {
     Client {
         config: config.clone(), version: "", server: .None, capabilities: ServerCapabilities {}, instructions: .None, oauth: .None, cancel: .None,
-        link, child: move child, input: Lines.new(), standing: .None, sse: SseReader.new(), stand_at: 0, stood: 0, quiet: false, heard: 0, early: .None, url: url.clone(), endpoint: "", session: .None, prefix: "", next: 1, shares: 0, params: std.Map.new<str, Vec<ParamHeader>>(),
+        link, child: move child, input: Lines.new(), standing: .None, sse: SseReader.new(), stand_at: 0, stood: 0, quiet: false, heard: 0, listening: .Off, early: .None, url: url.clone(), endpoint: "", session: .None, prefix: "", next: 1, shares: 0, params: std.Map.new<str, Vec<ParamHeader>>(),
     }
 }
 
@@ -531,11 +541,15 @@ pub fn Client.notify<T: std.Json>(mut c: Client, method: str, params: T)
 
 /// Tells the server about changes until `on` answers [[Reply.Stop]]: it gets the notifications
 /// `filter` asks for. Blocks, so use a client of its own ([[Client.share]]) next to others.
+/// [[ClientConfig.timeout_ms]] does not apply once the server has accepted the subscription.
 pub fn Client.listen<S>(mut c: Client, filter: SubscriptionFilter, mut state: S, on: (mut S, move ClientEvent) -> Reply)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Tls, http.HostLookup } fails { CallError } {
     let ended: Result<(), CallError> = if c.version == LATEST {
         let params = SubscriptionsListenRequestParams { meta: std.json.object().finish(), notifications: filter.clone() }
-        try { let _ = c.call_raw("subscriptions/listen", std.json.encode(params), mut state, on)? }
+        c.listening = .Asked
+        let r: Result<(), CallError> = try { let _ = c.call_raw("subscriptions/listen", std.json.encode(params), mut state, on)? }
+        c.listening = .Off
+        r
     } else {
         for uri in filter.resource_subscriptions { let _ = c.call(request_subscribe(SubscribeRequestParams { uri: uri.clone() }), mut state, on)? }
         try c.hear(mut state, on)
@@ -724,6 +738,7 @@ priv fn Client.read_stdio<S>(mut c: Client, id: Option<jsonrpc.Id>, mut state: S
 priv fn Client.handle<S>(mut c: Client, raw: [u8], id: Option<jsonrpc.Id>, mut state: S, on: (mut S, move ClientEvent) -> Reply)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Tls, http.HostLookup } fails { CallError } {
     for m in parse(raw).messages {
+        if c.listening is .Asked && m is .Notification(n) && n.method == "notifications/subscriptions/acknowledged" { c.listening = .Accepted }
         match react(m, id, mut state, on) {
             .Go => {}
             .Send(text) => c.write(text, mut state, on)?
@@ -735,15 +750,17 @@ priv fn Client.handle<S>(mut c: Client, raw: [u8], id: Option<jsonrpc.Id>, mut s
 
 // --- HTTP ---------------------------------------------------------------------------------------
 
+priv fn Client.is_timed(c: Client) -> bool { c.config.timeout_ms > 0 && !(c.listening is .Accepted) }
+
 /// Ends a wait that was cancelled or takes too long.
 priv fn Client.check_time(c: Client) needs { std.sys.Clock, std.tasks.Tasks } fails { CallError } {
     if c.is_cancelled() { fail CallError.Stopped }
-    if c.config.timeout_ms > 0 && now_ms() > c.heard + c.config.timeout_ms { fail CallError.TimedOut }
+    if c.is_timed() && now_ms() > c.heard + c.config.timeout_ms { fail CallError.TimedOut }
 }
 
 /// How long to wait before looking around again.
 priv fn Client.look(c: Client) -> u64 needs { std.sys.Clock } {
-    if c.config.timeout_ms == 0 { return LOOK_MS }
+    if !c.is_timed() { return LOOK_MS }
     let end = c.heard + c.config.timeout_ms
     let now = now_ms()
     std.num.min(LOOK_MS, if end > now { end - now + 1 } else { 1 })
@@ -1021,6 +1038,8 @@ priv fn Client.hear<S>(mut c: Client, mut state: S, on: (mut S, move ClientEvent
     let renewed = false
     let r: Result<(), CallError> = try {
         while !c.is_cancelled() {
+            // Silence is normal here.
+            c.heard = now_ms()
             if c.link is .Stdio { let _ = c.read_stdio(.None, mut state, on)? } else {
                 let moved = c.tend(.None, mut state, on)?
                 if c.stood == 200 { renewed = false }
@@ -1033,7 +1052,6 @@ priv fn Client.hear<S>(mut c: Client, mut state: S, on: (mut S, move ClientEvent
                     c.stood = 0
                     c.stand_at = 0
                 } else if c.stood != 0 && c.stood != 200 && c.standing.is_none() { fail CallError.Http { status: c.stood, body: "" } }
-                // Silence is normal here.
                 c.heard = now_ms()
                 c.idle(moved, [])?
             }
