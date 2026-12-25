@@ -260,6 +260,19 @@ test "a client that does not read is made to wait" {
     assert n < 100 && h.pending(a).len() < 2 * AHEAD
 }
 
+test "an answer to HEAD has no body" {
+    let s = test_server()
+    let h = HttpCore.new(HttpConfig {}, "seed")
+    let a = h.connected()
+    for path in ["/mcp", "/nothing"] {
+        let r = over(mut h, mut s, a, "HEAD $path HTTP/1.1\r\nHost: localhost\r\n\r\n", .None)
+        assert r.contains("\r\nContent-Length: ") && !r.contains("Content-Length: 0") && r.ends_with("\r\n\r\n")
+    }
+    assert over(mut h, mut s, a, "GET /nothing HTTP/1.1\r\nHost: localhost\r\n\r\n", .None).ends_with("\r\n\r\nNot Found")
+    assert over(mut h, mut s, a, "HEAD /mcp HTTP/1.1\r\nHost: localhost\r\n\r\n", .None).ends_with("\r\n\r\n")
+    assert over(mut h, mut s, a, "broken\r\n\r\n", .None).ends_with("\r\n\r\nBad Request")
+}
+
 test "a batch runs as a whole or not at all" {
     let s = test_server()
     let h = HttpCore.new(HttpConfig {}, "seed")

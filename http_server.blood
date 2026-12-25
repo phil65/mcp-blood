@@ -91,6 +91,8 @@ priv struct Conn {
     /// The stream that writes to it, if a request is being answered.
     stream: Option<u64>
     http10: bool
+    /// The request was `HEAD`, whose answer has no body.
+    bare: bool
     keep: bool
     /// Close it once `tx` is out.
     ending: bool
@@ -163,7 +165,7 @@ const AHEAD: u64 = 1_048_576
 /// Registers a connection and gives its slot.
 pub fn HttpCore.connected(mut h: HttpCore) -> u64 {
     let c = Conn {
-        serial: h.next, open: true, rx: std.bytes.Bytes.new(), scan: 0, chunks: http.ChunkedDecoder.new(), body: std.bytes.Bytes.new(), fed: 0, invited: false, tx: std.bytes.Bytes.new(), sent: 0, stream: .None, http10: false, keep: true,
+        serial: h.next, open: true, rx: std.bytes.Bytes.new(), scan: 0, chunks: http.ChunkedDecoder.new(), body: std.bytes.Bytes.new(), fed: 0, invited: false, tx: std.bytes.Bytes.new(), sent: 0, stream: .None, http10: false, bare: false, keep: true,
         ending: false, at: h.now, origin: .None,
     }
     h.next += 1
@@ -256,10 +258,12 @@ pub fn HttpCore.next_request(mut h: HttpCore, slot: u64) -> Option<(HttpRequest,
     match step {
         .More => .None
         .Refused { status, .. } => {
+            h.conns[slot].bare = false
             h.refuse(slot, status)
             .None
         }
         .Whole { head, end } => {
+            h.conns[slot].bare = head.method is .Head
             let max = h.config.max_body
             let body: Vec<u8> = Vec.new()
             let used: u64 = end
@@ -843,7 +847,7 @@ pub fn HttpCore.answer(mut h: HttpCore, slot: u64, a: HttpAnswer) {
     h.head(slot, a.status, headers)
     if a.status != 204 { h.conns[slot].tx.push_str("Content-Length: ${a.body.len()}\r\n") }
     h.conns[slot].tx.push_str("\r\n")
-    h.conns[slot].tx.push_str(a.body)
+    if !h.conns[slot].bare { h.conns[slot].tx.push_str(a.body) }
     if !h.conns[slot].keep { h.conns[slot].ending = true }
 }
 
