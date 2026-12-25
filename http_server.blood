@@ -88,6 +88,10 @@ priv struct Conn {
     invited: bool
     tx: std.bytes.Bytes
     sent: u64
+    /// `tx` ended here when the client had last read all there was. What comes behind it piles up.
+    mark: u64
+    /// Where the latest event starts in `tx`.
+    newest: u64
     /// The stream that writes to it, if a request is being answered.
     stream: Option<u64>
     http10: bool
@@ -155,7 +159,8 @@ pub fn HttpCore.new(config: HttpConfig, seed: [u8]) -> HttpCore {
 
 /// How many events a stream keeps for clients that come back.
 const LOG: u64 = 1000
-/// A client that reads slower than this much piles up is cut off.
+/// A client that reads so slowly that this much piles up behind what it has not read is cut off. A single answer may
+/// be longer.
 const BACKLOG: u64 = 67_108_864
 /// How much a client may send ahead while it waits for an answer.
 const AHEAD: u64 = 1_048_576
@@ -165,7 +170,7 @@ const AHEAD: u64 = 1_048_576
 /// Registers a connection and gives its slot.
 pub fn HttpCore.connected(mut h: HttpCore) -> u64 {
     let c = Conn {
-        serial: h.next, open: true, rx: std.bytes.Bytes.new(), scan: 0, chunks: http.ChunkedDecoder.new(), body: std.bytes.Bytes.new(), fed: 0, invited: false, tx: std.bytes.Bytes.new(), sent: 0, stream: .None, http10: false, bare: false, keep: true,
+        serial: h.next, open: true, rx: std.bytes.Bytes.new(), scan: 0, chunks: http.ChunkedDecoder.new(), body: std.bytes.Bytes.new(), fed: 0, invited: false, tx: std.bytes.Bytes.new(), sent: 0, mark: 0, newest: 0, stream: .None, http10: false, bare: false, keep: true,
         ending: false, at: h.now, origin: .None,
     }
     h.next += 1
@@ -357,8 +362,11 @@ pub fn HttpCore.wrote(mut h: HttpCore, slot: u64, n: u64) -> bool {
     if h.conns[slot].sent == h.conns[slot].tx.len() {
         h.conns[slot].tx.clear()
         h.conns[slot].sent = 0
-        !h.conns[slot].ending
-    } else { h.conns[slot].tx.len() - h.conns[slot].sent <= BACKLOG }
+        h.conns[slot].mark = 0
+        h.conns[slot].newest = 0
+        return !h.conns[slot].ending
+    }
+    true
 }
 
 /// Moves the clock. Sends something on quiet streams and forgets what is too old. Gives the
@@ -372,8 +380,10 @@ pub fn HttpCore.tick(mut h: HttpCore, now: u64, mut s: Server) -> Vec<u64> {
         if h.conns[slot].stream is .Some(name) {
             let waiting = h.conns[slot].tx.len() - h.conns[slot].sent
             if waiting > 0 {
-                // It has stopped reading.
-                if waiting > BACKLOG || quiet > 60_000 { close.push(slot) }
+                if h.conns[slot].sent >= h.conns[slot].mark { h.conns[slot].mark = h.conns[slot].tx.len() }
+                let piled = h.conns[slot].newest - std.num.min(h.conns[slot].mark, h.conns[slot].newest)
+                // It has stopped reading, or reads too slowly.
+                if piled > BACKLOG || quiet > 60_000 { close.push(slot) }
                 continue
             }
             if quiet < h.config.keep_alive_ms { continue }
@@ -820,6 +830,7 @@ priv fn HttpCore.end_response(mut h: HttpCore, slot: u64) {
 }
 
 priv fn HttpCore.chunk(mut h: HttpCore, slot: u64, text: str) {
+    h.conns[slot].newest = h.conns[slot].tx.len()
     if h.conns[slot].http10 { h.conns[slot].tx.push_str(text) } else {
         h.conns[slot].tx.push_str("${std.text.fmt_hex_u64(text.len(), 1)}\r\n")
         h.conns[slot].tx.push_str(text)
