@@ -168,6 +168,20 @@ test "challenges" {
     for odd in ["", "=", "\"", "Bearer", "Bearer scope=\"open", "a=\\"] { let _ = challenge_param(odd, "scope") }
 }
 
+@timeout(ms: 30_000)
+test "listening goes on after a failed connection, but not for ever" {
+    // Nothing listens on this port.
+    let c = Client.http("http://127.0.0.1:1/mcp", ClientConfig { info: Implementation { name: "c", version: "1" }, capabilities: ClientCapabilities {} })
+    c.version = "2025-11-25"
+    c.sse.retry_ms = .Some(1)
+    let none = ()
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let heard: Result<(), CallError> = try c.listen(SubscriptionFilter {}, mut none, { _, move _e => Reply.Nothing })
+        assert heard is .Err(.Network(_)) && c.unreached == 10
+        Client.close(move c)
+    }
+}
+
 test "where secrets may go" {
     let away = Reach { any: false, here: false }
     let here = Reach { any: false, here: true }
