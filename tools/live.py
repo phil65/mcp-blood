@@ -159,6 +159,37 @@ for line in sys.stdin:
 """
 
 
+# Accepts a subscription and has nothing to say for a while. Ends one without a filter.
+# Its task takes long, and may be looked at once a minute.
+SLOW = """
+import json, sys, time
+def say(**m):
+    print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    if m["method"] == "server/discover":
+        say(id=m["id"], result={"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {"listChanged": True}}, "resultType": "complete", "ttlMs": 0, "cacheScope": "private"})
+    elif m["method"] == "subscriptions/listen":
+        meta = {"io.modelcontextprotocol/subscriptionId": m["id"]}
+        say(method="notifications/subscriptions/acknowledged", params={"_meta": meta, "notifications": {"toolsListChanged": True}})
+        if m["params"]["notifications"]:
+            time.sleep(3)
+            say(method="notifications/tools/list_changed", params={"_meta": meta})
+        else:
+            say(method="notifications/cancelled", params={"requestId": m["id"]})
+    elif m["method"] == "tasks/get":
+        say(id=m["id"], result={"taskId": "t", "status": "working", "createdAt": "", "lastUpdatedAt": "", "ttlMs": None, "pollIntervalMs": 60000, "resultType": "complete"})
+"""
+
+
+def patient() -> tuple[str, int, str]:
+    try:
+        done = subprocess.run([BUILD / "live-check", "patient", "stdio", sys.executable, "-c", SLOW], capture_output=True, text=True, timeout=50, check=False)
+        return "patient", done.returncode, done.stdout + done.stderr
+    except subprocess.TimeoutExpired as e:
+        return "patient", 1, f"{(e.stderr or b'').decode()}  FAIL took too long\n"
+
+
 def quiet(kind: str, version: str) -> tuple[str, int, str]:
     """Connects to a server that ignores the first question."""
     try:
@@ -225,7 +256,7 @@ def main() -> int:
     # The transport of 2024-11-05 is found after the newer ones fail.
     runs.append(("legacy", "http", "/sse"))
     with ThreadPoolExecutor(8) as pool:
-        jobs = [pool.submit(live, *r) for r in runs] + [pool.submit(login, "login", Login), pool.submit(login, "login 2024-11-05", OldLogin), pool.submit(quiet, "old", "2025-11-25"), pool.submit(quiet, "slow", "2026-07-28")]
+        jobs = [pool.submit(live, *r) for r in runs] + [pool.submit(login, "login", Login), pool.submit(login, "login 2024-11-05", OldLogin), pool.submit(quiet, "old", "2025-11-25"), pool.submit(quiet, "slow", "2026-07-28"), pool.submit(patient)]
         results = [j.result() for j in jobs]
     for name, code, text in results:
         print(f"{name}: {'ok' if code == 0 else 'FAILED'}")

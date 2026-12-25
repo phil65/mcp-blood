@@ -224,11 +224,43 @@ fn log_in(mut c: mcp.Client, mut s: State)
     check(mut s, "refresh token replaced", o != "" && o != "refresh-1", o)
 }
 
+/// A server that takes its time.
+fn wait_for(mut c: mcp.Client, mut s: State)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks, http.Tls, http.HostLookup } fails { mcp.CallError } {
+    c.connect(mut s, on)?
+    c.config.timeout_ms = 1000
+    let filter = mcp.SubscriptionFilter { tools_list_changed: .Some(true) }
+    let heard: Result<(), mcp.CallError> = try c.listen(filter, mut s, { mut s, move e =>
+        if !(e is .Note(.ToolListChanged(_))) { return .Nothing }
+        s.notes.push("tools")
+        .Stop
+    })
+    check(mut s, "a silent subscription goes on", heard.is_ok() && count(s, "tools") == 1, if heard is .Err(e) { "$e" } else { "no change" })
+    let ended: Result<(), mcp.CallError> = try c.listen(mcp.SubscriptionFilter {}, mut s, { mut s, move e =>
+        if e is .Note(.Cancelled(_)) { s.notes.push("cancelled") }
+        .Nothing
+    })
+    check(mut s, "the server ends a subscription", ended.is_ok() && count(s, "cancelled") == 0, if ended is .Err(e) { "$e" } else { "told the handler" })
+    let stopper = std.tasks.CancelSource.new()
+    c.stop_on(stopper)
+    let waited: Result<mcp.DetailedTask, mcp.CallError> = scope {
+        let t = fork {
+            let _ = try std.tasks.sleep(std.time.millis(300))
+            stopper.cancel()
+        }
+        let r: Result<mcp.DetailedTask, mcp.CallError> = try c.await_task("t", mut s, on)
+        t.join_ok()
+        r
+    }
+    std.tasks.CancelSource.close(move stopper)
+    check(mut s, "waiting for a task can be stopped", waited is .Err(.Stopped), if waited is .Err(e) { "$e" } else { "no failure" })
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
         let args = std.os.args()
         if args.len() < 3 {
-            std.sys.Stdio.eprintln("usage: live-check auto|stateless|legacy|login stdio COMMAND | http URL")
+            std.sys.Stdio.eprintln("usage: live-check auto|stateless|legacy|login|patient stdio COMMAND ARG… | http URL")
             return 2
         }
         let era: mcp.Era = match args[0] {
@@ -237,8 +269,10 @@ pub fn main() -> u8 {
             _ => .Auto
         }
         let s = State { notes: Vec.new(), asked: 0, stubborn: false, trigger: .None, logins: 0, failed: 0 }
+        let command: Vec<str> = Vec.new()
+        for i in 2..args.len() { command.push(args[i].clone()) }
         let url: str = if args[1] == "http" { args[2].clone() } else { "" }
-        let made: Result<mcp.Client, std.sys.IoError> = try { if url == "" { mcp.Client.stdio(std.sys.command(args[2]), config(era))? } else { mcp.Client.http(url, config(era)) } }
+        let made: Result<mcp.Client, std.sys.IoError> = try { if url == "" { mcp.Client.stdio(std.sys.argv_command(command), config(era))? } else { mcp.Client.http(url, config(era)) } }
         match move made {
             .Err(e) => {
                 std.sys.Stdio.eprintln("$e")
@@ -248,7 +282,7 @@ pub fn main() -> u8 {
                 let r: Result<(), mcp.CallError> = if args[0] == "login" {
                     c.oauth = .Some(mcp.OAuth.new(mcp.OAuthConfig { client_name: "live-check", redirect_uri: "http://127.0.0.1:8977/callback" }))
                     try log_in(mut c, mut s)
-                } else { try run(mut c, url, mut s) }
+                } else if args[0] == "patient" { try wait_for(mut c, mut s) } else { try run(mut c, url, mut s) }
                 mcp.Client.close(move c)
                 if r is .Err(e) { check(mut s, "no error", false, "$e") }
                 if s.failed == 0 { 0 } else { 1 }

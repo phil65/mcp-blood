@@ -421,14 +421,16 @@ pub fn Server.cancel(mut s: Server, key: u64) {
     }
 }
 
-/// Ends every subscription, which a server should do before it stops.
-pub fn Server.end_subscriptions(mut s: Server) {
+/// Ends every subscription, which a server should do before it stops. On stdio, where no stream closes with it,
+/// `cancel` tells the client a second time, as the specification wants it there.
+pub fn Server.end_subscriptions(mut s: Server, cancel: bool = false) {
     let keys: Vec<u64> = Vec.new()
     for a in s.active { if a.listen.is_some() { keys.push(a.req.key) } }
     for key in keys {
         let .Some(i) = s.position(key) else { continue }
-        let result = with_meta("{}", META_SUBSCRIPTION, std.json.encode(s.active[i].req.id))
-        s.finish(key, result)
+        let id = std.json.encode(s.active[i].req.id)
+        s.finish(key, with_meta("{}", META_SUBSCRIPTION, id))
+        if cancel { s.out.push(Outgoing { to: .Request(key), text: encode_note("notifications/cancelled", "{\"requestId\":$id}"), last: false }) }
     }
 }
 
