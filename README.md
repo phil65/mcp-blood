@@ -4,7 +4,7 @@ The [Model Context Protocol](https://modelcontextprotocol.io) for [Blood](https:
 servers and clients, over stdio and HTTP, for every revision from 2024-11-05 to 2026-07-28. It passes the official
 [conformance suite](https://github.com/modelcontextprotocol/conformance) on both sides.
 
-An experiment, written against Blood 0.0.21, which still changes with every release.
+An experiment, written against Blood 0.0.23, which still changes with every release.
 
 ## Install
 
