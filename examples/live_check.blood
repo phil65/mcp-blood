@@ -114,6 +114,9 @@ fn run(mut c: mcp.Client, url: str, mut s: State)
     let bad: Result<mcp.ToolOutcome, mcp.CallError> = try c.call_tool("no such tool", value("{}"), mut s, on)
     check(mut s, "error", bad is .Err(.Refused(_)), text(bad))
 
+    let raw: Result<str, mcp.CallError> = try c.call_raw("tools/call", "{\n  \"name\": \"test_simple_text\",\n  \"arguments\": {\n    \"a\": 1\n  }\n}", mut s, on)
+    check(mut s, "parameters in several lines", raw is .Ok(t) && t.contains("simple text"), if raw is .Err(e) { "$e" } else { "another answer" })
+
     let e: Result<mcp.ToolOutcome, mcp.CallError> = try c.call_tool("test_elicitation_sep1034_defaults", value("{}"), mut s, on)
     check(mut s, "elicitation with defaults", s.asked == 1 && text(e).contains("John Doe"), text(e))
     let m: Result<mcp.ToolOutcome, mcp.CallError> = try c.call_tool("test_sampling", value("{\"prompt\":\"x\"}"), mut s, on)

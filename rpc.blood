@@ -94,6 +94,9 @@ priv fn encode_error(id: jsonrpc.Id, e: jsonrpc.RpcError) -> str {
     out.to_str() ?? "{}"
 }
 
+/// JSON text as a message for stdio: it may have line breaks between its tokens, where a space does as well.
+priv fn one_line(json: str) -> str { json.replace("\n", " ").replace("\r", " ") }
+
 /// Splits a byte stream into lines, wherever it is cut.
 pub struct Lines {
     priv input: std.bytes.Bytes

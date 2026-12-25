@@ -183,6 +183,15 @@ test "no padding in tokens" {
     assert b64(one) == "YQ"
 }
 
+test "a message for stdio is one line" {
+    let id = jsonrpc.Id.int(1)
+    let line = one_line(encode_request(id, "x", "{\r\n  \"a\": \"b\\nc\"\n}"))
+    assert !line.contains("\n") && !line.contains("\r") && line.contains("\\n")
+    let p = parse(line)
+    assert p.errors.len() == 0 && p.messages.len() == 1 && p.messages[0] is .Request(r) && json_text(r.params ?? "", "a") == .Some("b\nc")
+    assert one_line("{\"a\":1}") == "{\"a\":1}"
+}
+
 test "_meta is found by its key, not by its text" {
     assert with_meta("{\"arguments\":{},\"t\":\"{}\",\"_meta\":{}}", "k", "1") == "{\"_meta\":{\"k\":1},\"arguments\":{},\"t\":\"{}\"}"
     assert with_meta("{\"_meta\":null}", "k", "1") == "{\"_meta\":{\"k\":1}}"

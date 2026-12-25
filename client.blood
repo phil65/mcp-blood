@@ -692,7 +692,7 @@ priv fn Client.write_stdio(mut c: Client, text: str) fails { CallError } {
     let ok = false
     match move held {
         .Some(child) => {
-            ok = (try child.write_all("$text\n")).is_ok()
+            ok = (try child.write_all("${one_line(text)}\n")).is_ok()
             c.child = .Some(move child)
         }
         .None => c.child = .None
