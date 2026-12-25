@@ -57,6 +57,21 @@ test "on stdio, requests of both eras can be cancelled" {
     assert s.next_event().is_none()
 }
 
+test "a server is busy until every request has its answer" {
+    let s = test_server()
+    let c = StdioCore.new()
+    for id in [1u64, 2] { c.received("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"x\",$META}}\n", mut s) }
+    c.received("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"subscriptions/listen\",\"params\":{\"notifications\":{},$META}}\n", mut s)
+    let keys: Vec<u64> = Vec.new()
+    while s.next_event() is .Some(e) { if e is .Call { req, .. } { keys.push(req.key) } }
+    assert keys.len() == 2
+    s.end_subscriptions()
+    s.reply(keys[1], text_result("done"))
+    assert s.busy()
+    s.reply(keys[0], text_result("done"))
+    assert !s.busy()
+}
+
 test "broken input is answered" {
     let s = test_server()
     let c = StdioCore.new()
@@ -363,6 +378,32 @@ test "a client that does not read is made to wait" {
     assert n < 100 && h.pending(a).len() < 2 * AHEAD
 }
 
+test "a long answer is no reason to hang up, a pile of them is" {
+    let s = Server.new(Implementation { name: "t", version: "1" }, ServerCapabilities { tools: .Some(ServerCapabilitiesTools { list_changed: .Some(true) }) })
+    let h = HttpCore.new(HttpConfig {}, "seed")
+    let a = h.connected()
+    let long = std.text.join(Vec.filled(BACKLOG / 1024 + 1, std.text.join(Vec.filled(64, "0123456789abcdef"), "")), "")
+    h.answer(a, HttpAnswer { status: 200, body: long.clone() })
+    assert h.wrote(a, 1000) && h.tick(1, mut s).len() == 0
+    assert h.wrote(a, h.pending(a).len()) && h.pending(a).len() == 0
+
+    // The stream of a session, on which one message after the other comes.
+    let session = opened(mut h, mut s, a, "2025-06-18")
+    let _ = over(mut h, mut s, a, "GET /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: $session\r\n\r\n", .None)
+    let half = long[0..long.len() / 2].clone()
+    let closed: u64 = 0
+    let n: u64 = 0
+    while closed == 0 && n < 10 {
+        s.out.push(Outgoing { to: .Session(s.sessions[0].id), text: half.clone() })
+        h.route(mut s)
+        assert h.wrote(a, 1000)
+        closed = h.tick(1, mut s).len()
+        n += 1
+    }
+    // The first is what it did not read, the last one does not count.
+    assert n == 4
+}
+
 test "an answer to HEAD has no body" {
     let s = test_server()
     let h = HttpCore.new(HttpConfig {}, "seed")
@@ -374,6 +415,24 @@ test "an answer to HEAD has no body" {
     assert over(mut h, mut s, a, "GET /nothing HTTP/1.1\r\nHost: localhost\r\n\r\n", .None).ends_with("\r\n\r\nNot Found")
     assert over(mut h, mut s, a, "HEAD /mcp HTTP/1.1\r\nHost: localhost\r\n\r\n", .None).ends_with("\r\n\r\n")
     assert over(mut h, mut s, a, "broken\r\n\r\n", .None).ends_with("\r\n\r\nBad Request")
+}
+
+test "a listener that fails is left alone for a moment" {
+    provide { std.sys.Host } {
+        let h = HttpCore.new(HttpConfig {}, "seed")
+        let fds = Vec.new_linear<Option<std.os.Fd>>()
+        defer close_all(move fds)
+        let writing: Vec<bool> = Vec.new()
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        // No descriptor at all fails like a process that has none left.
+        let listener = std.os.from_raw(-1)
+        let from = std.sys.Clock.now()
+        accept_all(listener, mut h, mut fds, mut writing, mut poller)
+        let took = std.sys.Clock.now() - from
+        let _ = std.os.into_raw(move listener)
+        assert took >= 20_000_000 && h.open_count() == 0
+    }
 }
 
 test "a batch runs as a whole or not at all" {

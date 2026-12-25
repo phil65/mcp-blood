@@ -73,8 +73,8 @@ pub fn StdioCore.route(mut c: StdioCore, mut s: Server) {
     }
 }
 
-/// Serves on stdin and stdout until the client closes stdin or the handler sets `stopping`. All
-/// of it happens on the calling thread; a second one only waits for input.
+/// Serves on stdin and stdout until the client closes stdin, or the handler has set `stopping` and every request
+/// has its answer. All of it happens on the calling thread; a second one only waits for input.
 pub fn serve_stdio<S>(mut server: Server, mut state: S, on: (mut S, move ServerEvent, mut Server) -> ())
     needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let input: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(64)
@@ -100,7 +100,7 @@ pub fn serve_stdio<S>(mut server: Server, mut state: S, on: (mut S, move ServerE
                 c.route(mut server)
             }
             c.flush()?
-            if server.stopping { break }
+            if server.stopping && !server.busy() { break }
             // The handler may have asked for an earlier time.
             wait = server.tick(std.sys.Clock.now() / 1_000_000)
             match input.recv_timeout(if wait is .Some(ms) { ms * 1_000_000 } else { std.u64.MAX }) {
