@@ -146,6 +146,39 @@ test "HTTP answers may arrive cut anywhere" (seed: u64) {
     }
 }
 
+/// Asks a server on stdio that has `script` for a shell program.
+priv fn asked(script: str, extension: Option<str>) -> Result<str, CallError> needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, http.HostLookup } fails { std.sys.IoError } {
+    let caps = ClientCapabilities {}
+    if extension is .Some(name) {
+        let all = std.Map.new<str, std.json.Value>()
+        all.insert(name.clone(), std.json.object().finish())
+        caps.extensions = .Some(move all)
+    }
+    let config = ClientConfig { info: Implementation { name: "c", version: "1" }, capabilities: caps, timeout_ms: 20_000 }
+    provide { http.TlsNone } {
+        let c = Client.stdio(std.sys.argv_command(["sh", "-c", script.clone()]), config)?
+        c.version = LATEST.clone()
+        let none = ()
+        let r: Result<str, CallError> = try c.call_raw("tools/call", "{}", mut none, { _, move _e => Reply.Nothing })
+        Client.close(move c)
+        r
+    }
+}
+
+test "a result of a type nobody has agreed on is no result" {
+    let script = "read -r line; echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]MORE}}'; read -r line"
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        assert asked(script.replace("MORE", ""), .None)?.is_ok()
+        assert asked(script.replace("MORE", ",\"resultType\":\"complete\""), .None)?.is_ok()
+        let task = script.replace("MORE", ",\"resultType\":\"task\"")
+        assert asked(task, .None)? is .Err(.Malformed(_))
+        assert asked(task, .Some(TASKS_EXTENSION.clone()))?.is_ok()
+        let other = script.replace("MORE", ",\"resultType\":\"_other\"")
+        assert asked(other, .None)? is .Err(.Malformed(_)) && asked(other, .Some(TASKS_EXTENSION.clone()))? is .Err(.Malformed(_))
+        assert asked(other, .Some("com.example/other"))?.is_ok()
+    }
+}
+
 test "challenges" {
     let h = "Basic realm=\"a, scope=b\", Bearer error=\"insufficient_scope\", scope=\"x \\\"y\\\"\", resource_metadata=https://a/b"
     assert challenge_param(h, "scope") is .Some(s) && s == "x \"y\""

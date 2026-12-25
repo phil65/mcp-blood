@@ -387,7 +387,9 @@ pub fn Client.call_raw<S>(mut c: Client, method: str, params: str, mut state: S,
                 fail e
             }
         }
-        if json_text(result, "resultType") != .Some("input_required") {
+        let kind = json_text(result, "resultType") ?? "complete"
+        if kind != "input_required" {
+            if c.version == LATEST && !c.knows(kind) { fail CallError.Malformed("the result of $method has the unknown type `$kind`") }
             return if method == "tools/list" { c.learn_tools(result) } else { move result }
         }
         rounds += 1
@@ -409,6 +411,15 @@ pub fn Client.call_raw<S>(mut c: Client, method: str, params: str, mut state: S,
         if json_field(result, "requestState") is .Some(s) { now = with_default(now, "requestState", s) }
         continue
     }
+}
+
+/// Whether results may be of this type. Extensions bring their own, so a client that names one of those this library
+/// does not know has to look at the type itself.
+priv fn Client.knows(c: Client, kind: str) -> bool {
+    if kind == "complete" { return true }
+    let .Some(all) = c.config.capabilities.extensions else { return false }
+    for name in all.keys_view() { if name != TASKS_EXTENSION || kind == "task" { return true } }
+    false
 }
 
 /// Hands a request of the server to the handler.
