@@ -270,6 +270,18 @@ test "a batch runs as a whole or not at all" {
     assert s.next_event().is_none()
 }
 
+test "Accept may take several lines" {
+    let s = test_server()
+    let h = HttpCore.new(HttpConfig {}, "seed")
+    let a = h.connected()
+    let both = "Accept: application/json, text/event-stream\r\n"
+    let hello = posted(HELLO.trim())
+    for lines in ["Accept: application/json\r\nAccept: text/event-stream\r\n", "accept: text/event-stream\r\nAccept: application/json\r\n", ""] {
+        assert over(mut h, mut s, a, hello.replace(both, lines), .None).starts_with("HTTP/1.1 200")
+    }
+    assert over(mut h, mut s, a, hello.replace(both, "Accept: application/json\r\nAccept: text/html\r\n"), .None).starts_with("HTTP/1.1 406")
+}
+
 test "a cancelled request ends its response" {
     let s = test_server()
     let h = HttpCore.new(HttpConfig {}, "seed")
