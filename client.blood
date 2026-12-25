@@ -30,6 +30,9 @@ pub struct ClientConfig {
     pub log_level: Option<LoggingLevel> = .None
     /// How long the server may stay silent during a call.
     pub timeout_ms: u64 = 300_000
+    /// The same for the first question with [[Era.Auto]] on stdio: older servers may ignore whatever
+    /// comes before `initialize`, which is tried next. 0 leaves it at `timeout_ms`.
+    pub probe_ms: u64 = 5_000
     /// Asks for progress notifications with every request.
     pub progress: bool = true
     /// Watches for what the server says on its own while a call runs, such as that its tools changed.
@@ -226,32 +229,59 @@ pub fn Client.is_legacy(c: Client) -> bool { c.version != LATEST && c.version !=
 /// Agrees on a revision with the server.
 pub fn Client.connect<S>(mut c: Client, mut state: S, on: (mut S, move ClientEvent) -> Reply)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Tls, http.HostLookup } fails { CallError } {
-    if !(c.config.era is .Legacy) {
-        c.version = LATEST.clone()
-        let ask_them = Request<DiscoverResult> { method: "server/discover", params: "{}" }
-        let found: Result<DiscoverResult, CallError> = try c.call(ask_them, mut state, on)
-        // A server that is just being updated may first refuse a revision it then has.
-        if found is .Err(e) { if speaks(e, [LATEST]) { found = try c.call(ask_them, mut state, on) } }
-        match move found {
-            .Ok(d) => {
-                if !d.supported_versions.contains(LATEST) {
-                    if c.config.era is .Stateless { fail CallError.Malformed("the server speaks only ${std.text.join(d.supported_versions, ", ")}") }
-                } else {
-                    c.capabilities = d.capabilities.clone()
-                    c.instructions = d.instructions.clone()
-                    if d.meta is .Some(m) && json_field(std.json.encode(m), META_SERVER) is .Some(raw) {
-                        c.server = (try std.json.decode<Implementation>(raw)).ok()
-                    }
-                    return
-                }
-            }
-            .Err(e) => if c.config.era is .Stateless || !is_old_server(e) {
+    if c.config.era is .Legacy {
+        c.initialize(mut state, on)?
+        return
+    }
+    let limit = c.config.timeout_ms
+    let probe = c.config.probe_ms
+    let short = c.config.era is .Auto && c.link is .Stdio && probe > 0 && (limit == 0 || probe < limit)
+    if short { c.config.timeout_ms = probe }
+    let found: Result<bool, CallError> = try c.discover(mut state, on)
+    c.config.timeout_ms = limit
+    let silent = false
+    match move found {
+        .Ok(true) => return
+        .Ok(false) => {}
+        .Err(e) => {
+            if c.config.era is .Stateless || !is_old_server(e) {
                 c.version = ""
-                fail e
+                fail e.clone()
             }
+            silent = short && e is .TimedOut
         }
     }
-    c.initialize(mut state, on)?
+    let opened: Result<(), CallError> = try c.initialize(mut state, on)
+    if move opened is .Err(e) {
+        // It was only slow to start, and has no `initialize`.
+        if silent && e is .Refused(_) { if (try c.discover(mut state, on)) is .Ok(true) { return } }
+        c.version = ""
+        fail e
+    }
+}
+
+/// Asks for the revision without sessions. Gives `false` if the server names only others.
+priv fn Client.discover<S>(mut c: Client, mut state: S, on: (mut S, move ClientEvent) -> Reply) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Tls, http.HostLookup } fails { CallError } {
+    c.version = LATEST.clone()
+    let ask_them = Request<DiscoverResult> { method: "server/discover", params: "{}" }
+    let found: Result<DiscoverResult, CallError> = try c.call(ask_them, mut state, on)
+    // A server that is just being updated may first refuse a revision it then has.
+    if found is .Err(e) { if speaks(e, [LATEST]) { found = try c.call(ask_them, mut state, on) } }
+    let d: DiscoverResult = match move found {
+        .Ok(d) => d.clone()
+        .Err(e) => fail e
+    }
+    if !d.supported_versions.contains(LATEST) {
+        if c.config.era is .Stateless { fail CallError.Malformed("the server speaks only ${std.text.join(d.supported_versions, ", ")}") }
+        return false
+    }
+    c.capabilities = d.capabilities.clone()
+    c.instructions = d.instructions.clone()
+    if d.meta is .Some(m) && json_field(std.json.encode(m), META_SERVER) is .Some(raw) {
+        c.server = (try std.json.decode<Implementation>(raw)).ok()
+    }
+    true
 }
 
 /// Whether the server refused a revision and says it has one of these.
