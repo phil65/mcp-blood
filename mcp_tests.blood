@@ -118,7 +118,7 @@ test "an event counts as received once it is complete" {
 
 priv fn body_of(raw: str, step: u64) -> str needs { std.sys.Net } {
     provide { http.TlsNone } {
-        let p = new_pipe(-1, .None, .None)
+        let p = new_pipe(-1, .None, .None, std.bytes.Bytes.new())
         let b = std.bytes.of_str(raw)
         let at: u64 = 0
         let bad = false
@@ -143,6 +143,80 @@ test "HTTP answers may arrive cut anywhere" (seed: u64) {
         assert body_of("HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n", step) == "202 true - "
         assert body_of("HTTP/1.0 200 OK\r\n\r\nhello", step) == "200 false - hello"
         assert body_of("SMTP ready\r\n\r\n", step) == "bad"
+    }
+}
+
+/// Asks a server on stdio that has `script` for a shell program.
+priv fn asked(script: str, extension: Option<str>) -> Result<str, CallError> needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, http.HostLookup } fails { std.sys.IoError } {
+    let caps = ClientCapabilities {}
+    if extension is .Some(name) {
+        let all = std.Map.new<str, std.json.Value>()
+        all.insert(name.clone(), std.json.object().finish())
+        caps.extensions = .Some(move all)
+    }
+    let config = ClientConfig { info: Implementation { name: "c", version: "1" }, capabilities: caps, timeout_ms: 20_000 }
+    provide { http.TlsNone } {
+        let c = Client.stdio(std.sys.argv_command(["sh", "-c", script.clone()]), config)?
+        c.version = LATEST.clone()
+        let none = ()
+        let r: Result<str, CallError> = try c.call_raw("tools/call", "{}", mut none, { _, move _e => Reply.Nothing })
+        Client.close(move c)
+        r
+    }
+}
+
+test "a result of a type nobody has agreed on is no result" {
+    let script = "read -r line; echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]MORE}}'; read -r line"
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        assert asked(script.replace("MORE", ""), .None)?.is_ok()
+        assert asked(script.replace("MORE", ",\"resultType\":\"complete\""), .None)?.is_ok()
+        let task = script.replace("MORE", ",\"resultType\":\"task\"")
+        assert asked(task, .None)? is .Err(.Malformed(_))
+        assert asked(task, .Some(TASKS_EXTENSION.clone()))?.is_ok()
+        let other = script.replace("MORE", ",\"resultType\":\"_other\"")
+        assert asked(other, .None)? is .Err(.Malformed(_)) && asked(other, .Some(TASKS_EXTENSION.clone()))? is .Err(.Malformed(_))
+        assert asked(other, .Some("com.example/other"))?.is_ok()
+    }
+}
+
+/// Parameters that no pipe or socket takes at once.
+priv fn bulky(n: u64) -> str { "{\"x\":\"${std.text.join(Vec.filled(n / 10, "0123456789"), "")}\"}" }
+
+priv fn hasty() -> ClientConfig { ClientConfig { info: Implementation { name: "c", version: "1" }, capabilities: ClientCapabilities {}, timeout_ms: 300 } }
+
+@timeout(ms: 60_000)
+test "a program that does not read holds nobody up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let dir = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        // It reads once this file is there, and answers the second request if the first was cancelled.
+        let go = dir.join("go")?
+        let script = "until [ -e \"$$0\" ]; do sleep 0.05; done; while read -r line; do case $$line in *notifications/cancelled*) id=2;; *'\"last\"}}') echo '{\"jsonrpc\":\"2.0\",\"id\":'$$id',\"result\":{}}';; esac; done"
+        let c = Client.stdio(std.sys.argv_command(["sh", "-c", script, go.clone()]), hasty())?
+        defer Client.close(move c)
+        c.version = LATEST.clone()
+        let none = ()
+        let stuck: Result<str, CallError> = try c.call_raw("tools/call", bulky(300_000), mut none, { _, move _e => Reply.Nothing })
+        assert stuck is .Err(.TimedOut)
+        std.sys.write_text(go, "")?
+        c.config.timeout_ms = 30_000
+        // The rest of the first message and the cancellation go out before it.
+        let after: Result<str, CallError> = try c.call_raw("tools/call", "{\"name\":\"last\"}", mut none, { _, move _e => Reply.Nothing })
+        assert after is .Ok(_)
+    }
+}
+
+@timeout(ms: 60_000)
+test "an HTTP server that does not read holds nobody up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let c = Client.http("http://127.0.0.1:${std.sys.Net.local_port(listener)?}/mcp", hasty())
+        defer Client.close(move c)
+        c.version = LATEST.clone()
+        let none = ()
+        let r: Result<str, CallError> = try c.call_raw("tools/call", bulky(30_000_000), mut none, { _, move _e => Reply.Nothing })
+        assert r is .Err(.TimedOut)
     }
 }
 
@@ -188,6 +262,15 @@ test "a DER signature becomes 64 bytes" {
 test "no padding in tokens" {
     let one: [u8] = "a"
     assert b64(one) == "YQ"
+}
+
+test "a message for stdio is one line" {
+    let id = jsonrpc.Id.int(1)
+    let line = one_line(encode_request(id, "x", "{\r\n  \"a\": \"b\\nc\"\n}"))
+    assert !line.contains("\n") && !line.contains("\r") && line.contains("\\n")
+    let p = parse(line)
+    assert p.errors.len() == 0 && p.messages.len() == 1 && p.messages[0] is .Request(r) && json_text(r.params ?? "", "a") == .Some("b\nc")
+    assert one_line("{\"a\":1}") == "{\"a\":1}"
 }
 
 test "_meta is found by its key, not by its text" {

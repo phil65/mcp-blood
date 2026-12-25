@@ -1,4 +1,4 @@
-/// One HTTP/1.1 exchange that never blocks once it is open, so that a client can watch several.
+/// One HTTP/1.1 exchange that never blocks once it is connected, so that a client can watch several.
 /// `http.HttpStream` closes when a wait ends, and waits for one connection only.
 namespace mcp
 
@@ -10,6 +10,9 @@ priv struct Pipe {
     fd: Option<std.os.Fd>
     /// The descriptor, for waiting.
     raw: i32
+    /// The request, and how much of it is out.
+    output: std.bytes.Bytes
+    sent: u64
     input: std.bytes.Bytes
     head: Option<http.ReplyHead>
     chunks: http.ChunkedDecoder
@@ -21,7 +24,7 @@ priv struct Pipe {
 
 priv fn pipe_error(e: std.sys.IoError) -> CallError { if e.kind is .TimedOut { .TimedOut } else { .Network("$e") } }
 
-/// Connects and sends the request.
+/// Connects and starts to send the request. [[pull]] sends the rest.
 priv fn open_pipe(verb: http.Method, url: str, headers: Vec<(str, str)>, body: Option<str>) -> Pipe
     needs { std.sys.Net, std.sys.Clock, http.Tls, http.HostLookup } fails { CallError } {
     let u: http.Url = try { http.parse_url(url)? } catch { _ => fail CallError.Network("not a URL: $url") }
@@ -46,30 +49,37 @@ priv fn open_pipe(verb: http.Method, url: str, headers: Vec<(str, str)>, body: O
         let dialed: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(to, .Some(std.os.Timespec { sec: 10, nsec: 0 }))
         match move dialed {
             .Err(e) => why = pipe_error(e)
-            .Ok(fd) => return if u.scheme is .Https { start_tls(move fd, u.host, request)? } else { start_clear(move fd, request)? }
+            .Ok(fd) => return if u.scheme is .Https { start_tls(move fd, u.host, move request)? } else { start_clear(move fd, move request)? }
         }
     }
     fail why
 }
 
-priv fn new_pipe(raw: i32, move tls: Option<http.TlsStream>, move fd: Option<std.os.Fd>) -> Pipe {
-    Pipe { tls: move tls, fd: move fd, raw, input: std.bytes.Bytes.new(), head: .None, chunks: http.ChunkedDecoder.new(), left: 0, body: std.bytes.Bytes.new(), done: false }
+priv fn new_pipe(raw: i32, move tls: Option<http.TlsStream>, move fd: Option<std.os.Fd>, move output: std.bytes.Bytes) -> Pipe {
+    Pipe { tls: move tls, fd: move fd, raw, output: move output, sent: 0, input: std.bytes.Bytes.new(), head: .None, chunks: http.ChunkedDecoder.new(), left: 0, body: std.bytes.Bytes.new(), done: false }
 }
 
-priv fn start_clear(move fd: std.os.Fd, request: std.bytes.Bytes) -> Pipe needs { std.sys.Net } fails { CallError } {
-    let sent: Result<(), std.sys.IoError> = try {
-        std.sys.Net.send(fd, request.view_of())?
-        std.sys.Net.set_nonblocking(fd, true)?
+/// The pipe, after the first step of sending.
+priv fn begin(move p: Pipe) -> Pipe needs { std.sys.Net, http.Tls } fails { CallError } {
+    let first: Result<bool, CallError> = try push(mut p)
+    if move first is .Err(e) {
+        close_pipe(move p)
+        fail e
     }
-    if move sent is .Err(e) {
+    move p
+}
+
+priv fn start_clear(move fd: std.os.Fd, move request: std.bytes.Bytes) -> Pipe needs { std.sys.Net, http.Tls } fails { CallError } {
+    let ready: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(fd, true)
+    if move ready is .Err(e) {
         std.sys.Net.close_quiet(move fd)
         fail pipe_error(e)
     }
     let raw = std.os.into_raw(move fd)
-    new_pipe(raw, .None, .Some(std.os.from_raw(raw)))
+    begin(new_pipe(raw, .None, .Some(std.os.from_raw(raw)), move request))?
 }
 
-priv fn start_tls(move fd: std.os.Fd, host: str, request: std.bytes.Bytes) -> Pipe needs { std.sys.Net, std.sys.Clock, http.Tls } fails { CallError } {
+priv fn start_tls(move fd: std.os.Fd, host: str, move request: std.bytes.Bytes) -> Pipe needs { std.sys.Net, std.sys.Clock, http.Tls } fails { CallError } {
     let raw = std.os.into_raw(move fd)
     let started: Result<http.TlsStream, http.ClientError> = try http.Tls.connect_start(raw.to_u64(), http.TlsConnectConfig { server_name: host.clone(), alpn_h2: false, timeout_ms: 15_000 })
     match move started {
@@ -79,17 +89,9 @@ priv fn start_tls(move fd: std.os.Fd, host: str, request: std.bytes.Bytes) -> Pi
             fail network(e)
         }
         .Ok(s) => {
-            let sent: Result<bool, http.ClientError> = try {
-                let ready = http.Tls.handshake_within(s, .Some(15_000_000_000))?.is_some()
-                let at: u64 = 0
-                while ready && at < request.len() {
-                    if http.Tls.write_some_within(s, request.view_of()[at..request.len()], .Some(30_000_000_000))? is .Some(n) { at += n } else { ready = false }
-                }
-                let nothing: [u8] = ""
-                ready && http.Tls.write_some_within(s, nothing, .Some(30_000_000_000))?.is_some()
-            }
-            match sent {
-                .Ok(true) => new_pipe(raw, .Some(move s), .None)
+            let ready: Result<bool, http.ClientError> = try { http.Tls.handshake_within(s, .Some(15_000_000_000))?.is_some() }
+            match ready {
+                .Ok(true) => begin(new_pipe(raw, .Some(move s), .None, move request))?
                 .Ok(false) => {
                     http.Tls.close(move s)
                     fail CallError.TimedOut
@@ -115,8 +117,51 @@ priv fn close_pipe(move p: Pipe) needs { std.sys.Net, http.Tls } {
     }
 }
 
-/// Takes what has arrived. Gives `false` if that is nothing.
+/// Whether some of the request still has to go out.
+priv fn is_sending(p: Pipe) -> bool { p.output.len() > 0 }
+
+/// The descriptor, if it is to be watched for room as well.
+priv fn full(p: Pipe) -> Option<i32> { if is_sending(p) { .Some(p.raw) } else { .None } }
+
+/// Sends what the socket takes of the request. Gives `false` if that is nothing.
+priv fn push(mut p: Pipe) -> bool needs { std.sys.Net, http.Tls } fails { CallError } {
+    if !is_sending(p) { return false }
+    let from = p.sent
+    if p.tls is .Some(s) {
+        let whole = try {
+            while p.sent < p.output.len() {
+                let .Some(n) = http.Tls.write_some_within(s, p.output.view_of()[p.sent..p.output.len()], .Some(0))? else { break }
+                p.sent += n
+            }
+            // What the stream has taken may not be out yet.
+            let nothing: [u8] = ""
+            p.sent == p.output.len() && http.Tls.write_some_within(s, nothing, .Some(0))?.is_some()
+        } catch { e => fail network(e) }
+        if !whole { return p.sent > from }
+    } else if p.fd is .Some(fd) {
+        while p.sent < p.output.len() {
+            p.sent += try { std.sys.Net.send_from(fd, p.output, p.sent)? } catch {
+                e => {
+                    if e.is_interrupted() { continue }
+                    if e.kind is .WouldBlock { return p.sent > from }
+                    fail pipe_error(e)
+                }
+            }
+        }
+    }
+    p.output.clear()
+    p.sent = 0
+    true
+}
+
+/// Sends more of the request and takes what has arrived. Gives `false` if there was nothing to do.
 priv fn pull(mut p: Pipe) -> bool needs { std.sys.Net, http.Tls } fails { CallError } {
+    let pushed = push(mut p)?
+    take(mut p)? || pushed
+}
+
+/// Takes what has arrived. Gives `false` if that is nothing.
+priv fn take(mut p: Pipe) -> bool needs { std.sys.Net, http.Tls } fails { CallError } {
     if p.done { return false }
     let n: u64 = 0
     if p.tls is .Some(s) {
@@ -200,16 +245,18 @@ priv fn pipe_header(p: Pipe, name: str) -> Option<str> {
 
 priv fn is_events(p: Pipe) -> bool { std.text.ascii_lower_str(pipe_header(p, "Content-Type") ?? "").starts_with(SSE_TYPE) }
 
-/// Waits until something arrives on one of the descriptors, or for `ms`. Gives `false` if nothing
-/// did, and `true` if it cannot tell.
-priv fn wait_any(raws: [i32], ms: u64) -> bool needs { std.sys.Poll } {
+/// Waits until something arrives on one of the descriptors, or for `ms`. `full` may also just take more output.
+/// Gives `false` if nothing happened, and `true` if it cannot tell.
+priv fn wait_any(raws: [i32], ms: u64, full: Option<i32> = .None) -> bool needs { std.sys.Poll } {
     let opened: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
     let seen = true
     if move opened is .Ok(poller) {
         let ok = true
         for i in 0..raws.len() {
             let fd = std.os.from_raw(raws[i])
-            if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: i }, std.sys.Interest.of(.Readable))).is_err() { ok = false }
+            let want = std.sys.Interest.of(.Readable)
+            if full == .Some(raws[i]) { want = want.with(.Writable) }
+            if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: i }, want)).is_err() { ok = false }
             let _ = std.os.into_raw(move fd)
         }
         let events: Vec<std.sys.PollEvent> = Vec.new()
