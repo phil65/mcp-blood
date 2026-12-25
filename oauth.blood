@@ -558,6 +558,10 @@ priv fn ask_token(mut o: OAuth, place: Place, to: str, who: Registration, form: 
                 nonce = a.nonce.clone()
                 continue
             }
+            // It may have forgotten the client, which then registers again. Without a way to do so the ID stays.
+            if json_text(a.body, "error") == .Some("invalid_client") && place.register.is_some() {
+                o.registrations.retain { r => !(r.issuer == place.issuer && r.client_id == who.client_id) }
+            }
             let why = "no token from ${place.issuer}: ${problem(a)}"
             fail if a.status >= 500 || a.status == 429 { CallError.Network(why) } else { denied(why) }
         }

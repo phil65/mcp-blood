@@ -26,9 +26,9 @@ BUILD = ROOT / "build"
 
 class Login(BaseHTTPRequestHandler):
     """An MCP server of 2025-06-18 and its authorization server in one. A token is good for two calls, and the
-    second time the client wants to refresh it, the server is busy."""
+    second time the client wants to refresh it, the server is busy. The fourth time it has forgotten the client."""
 
-    state: dict = {"uses": 0, "issued": 0, "challenge": "", "codes": 0, "busy": 1}
+    state: dict = {"uses": 0, "issued": 0, "challenge": "", "codes": 0, "busy": 1, "clients": 0}
 
     def log_message(self, *_args: object) -> None:
         pass
@@ -66,13 +66,17 @@ class Login(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers["Content-Length"])).decode()
         s = self.state
         if self.path == "/register":
-            self.reply(201, {"client_id": "me", **json.loads(body)})
+            s["clients"] += 1
+            self.reply(201, {"client_id": f"client-{s['clients']}", **json.loads(body)})
         elif self.path == "/token":
             q = {k: v[0] for k, v in parse_qs(body).items()}
+            if q["client_id"] != ("client-2" if s["issued"] >= 4 else "client-1"):
+                self.reply(401, {"error": "invalid_client"})
+                return
             verifier = base64.urlsafe_b64encode(hashlib.sha256(q.get("code_verifier", "").encode()).digest()).decode().rstrip("=")
             good = (q["grant_type"] == "authorization_code" and q["code"] == "c o+d/e" and verifier == s["challenge"]) or (
                 q["grant_type"] == "refresh_token" and q["refresh_token"] == f"refresh-{s['issued']}")
-            if not good or q["resource"] != f"{self.base}/mcp" or q["client_id"] != "me":
+            if not good or q["resource"] != f"{self.base}/mcp":
                 self.reply(400, {"error": "invalid_grant"})
                 return
             if s["issued"] == 2 and s["busy"]:

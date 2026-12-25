@@ -204,7 +204,7 @@ fn run(mut c: mcp.Client, url: str, mut s: State)
     check(mut s, "works at the end", text(last).contains("simple text"), text(last))
 }
 
-/// A server that wants a login, whose tokens last for two calls.
+/// A server that wants a login, whose tokens last for two calls. `tools/live.py` tells what goes wrong there.
 fn log_in(mut c: mcp.Client, mut s: State)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks, http.Tls, http.HostLookup } fails { mcp.CallError } {
     c.connect(mut s, on)?
@@ -213,6 +213,10 @@ fn log_in(mut c: mcp.Client, mut s: State)
     for _ in 0..6 { if (try c.list_all_tools(mut s, on)).is_err() { failed += 1 } }
     check(mut s, "one login, then refreshing", s.logins == 1, "${s.logins} logins")
     check(mut s, "one call fails while no token can be had", failed == 1, "$failed failed")
+    for _ in 0..4 { let _ = c.list_all_tools(mut s, on)? }
+    let ids: Vec<str> = Vec.new()
+    if c.oauth is .Some(x) { for r in x.registrations { ids.push(r.client_id.clone()) } }
+    check(mut s, "registers again once the server has forgotten it", s.logins == 2 && std.text.join(ids, " ") == "client-2", "${s.logins} logins as ${std.text.join(ids, " ")}")
     let o: str = if c.oauth is .Some(x) { if x.tokens is .Some(t) { t.refresh_token ?? "" } else { "" } } else { "" }
     check(mut s, "refresh token replaced", o != "" && o != "refresh-1", o)
 }
