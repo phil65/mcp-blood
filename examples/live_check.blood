@@ -227,6 +227,11 @@ fn wait_for(mut c: mcp.Client, mut s: State)
         .Stop
     })
     check(mut s, "a silent subscription goes on", heard.is_ok() && count(s, "tools") == 1, if heard is .Err(e) { "$e" } else { "no change" })
+    let ended: Result<(), mcp.CallError> = try c.listen(mcp.SubscriptionFilter {}, mut s, { mut s, move e =>
+        if e is .Note(.Cancelled(_)) { s.notes.push("cancelled") }
+        .Nothing
+    })
+    check(mut s, "the server ends a subscription", ended.is_ok() && count(s, "cancelled") == 0, if ended is .Err(e) { "$e" } else { "told the handler" })
 }
 
 pub fn main() -> u8 {

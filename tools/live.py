@@ -114,7 +114,7 @@ for line in sys.stdin:
 """
 
 
-# Accepts a subscription and has nothing to say for a while.
+# Accepts a subscription and has nothing to say for a while. Ends one without a filter.
 SLOW = """
 import json, sys, time
 def say(**m):
@@ -126,8 +126,11 @@ for line in sys.stdin:
     elif m["method"] == "subscriptions/listen":
         meta = {"io.modelcontextprotocol/subscriptionId": m["id"]}
         say(method="notifications/subscriptions/acknowledged", params={"_meta": meta, "notifications": {"toolsListChanged": True}})
-        time.sleep(3)
-        say(method="notifications/tools/list_changed", params={"_meta": meta})
+        if m["params"]["notifications"]:
+            time.sleep(3)
+            say(method="notifications/tools/list_changed", params={"_meta": meta})
+        else:
+            say(method="notifications/cancelled", params={"requestId": m["id"]})
 """
 
 

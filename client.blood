@@ -540,7 +540,8 @@ pub fn Client.notify<T: std.Json>(mut c: Client, method: str, params: T)
 }
 
 /// Tells the server about changes until `on` answers [[Reply.Stop]]: it gets the notifications
-/// `filter` asks for. Blocks, so use a client of its own ([[Client.share]]) next to others.
+/// `filter` asks for. Also ends when the server ends the subscription. Blocks, so use a client of its own
+/// ([[Client.share]]) next to others.
 /// [[ClientConfig.timeout_ms]] does not apply once the server has accepted the subscription.
 pub fn Client.listen<S>(mut c: Client, filter: SubscriptionFilter, mut state: S, on: (mut S, move ClientEvent) -> Reply)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Tls, http.HostLookup } fails { CallError } {
@@ -739,6 +740,12 @@ priv fn Client.handle<S>(mut c: Client, raw: [u8], id: Option<jsonrpc.Id>, mut s
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Tls, http.HostLookup } fails { CallError } {
     for m in parse(raw).messages {
         if c.listening is .Asked && m is .Notification(n) && n.method == "notifications/subscriptions/acknowledged" { c.listening = .Accepted }
+        if c.version == LATEST && m is .Notification(n) && n.method == "notifications/cancelled" {
+            // On stdio, a server ends a subscription this way, and must not use it for anything else.
+            let ours = id is .Some(i) && json_field(n.params ?? "{}", "requestId") == .Some(std.json.encode(i))
+            if ours && !(c.listening is .Off) && c.early.is_none() { c.early = .Some(.Result { raw: "{}" }) }
+            continue
+        }
         match react(m, id, mut state, on) {
             .Go => {}
             .Send(text) => c.write(text, mut state, on)?

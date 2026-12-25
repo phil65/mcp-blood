@@ -66,6 +66,19 @@ test "broken input is answered" {
     assert said(mut c, mut s).contains("-32601")
 }
 
+test "a subscription on stdio ends with its result and a cancellation" {
+    let s = test_server()
+    let c = StdioCore.new()
+    c.received("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"subscriptions/listen\",\"params\":{\"notifications\":{},$META}}\n", mut s)
+    assert said(mut c, mut s).contains("acknowledged")
+    s.end_subscriptions(true)
+    let lines = said(mut c, mut s).trim().lines()
+    assert lines.len() == 2 && lines[0].contains("\"id\":7") && lines[0].contains("\"resultType\":\"complete\"")
+    assert lines[1] == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":7}}"
+    s.end_subscriptions(true)
+    assert said(mut c, mut s) == ""
+}
+
 test "header text survives" {
     for t in ["plain", " padded ", "é", "", "a\nb", "=?base64?x?="] {
         let h = header_text(t)

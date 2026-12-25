@@ -96,7 +96,7 @@ pub fn serve_stdio<S>(mut server: Server, mut state: S, on: (mut S, move ServerE
             }
             c.route(mut server)
             if server.stopping {
-                server.end_subscriptions()
+                server.end_subscriptions(true)
                 c.route(mut server)
             }
             c.flush()?
