@@ -76,7 +76,7 @@ fn on(mut s: State, move e: mcp.ClientEvent) -> mcp.Reply needs { std.sys.Net, s
             match move child {
                 .Err(_) => .Nothing
                 .Ok(k) => {
-                    let to: Option<str> = (try mcp.await_redirect("http://127.0.0.1:8977/callback", 5000)).ok()
+                    let to: Option<str> = (try mcp.await_redirect("http://127.0.0.1:8977/callback", 5000, url)).ok()
                     let _ = k.wait_within(2_000_000_000) ?? .None
                     std.sys.IoChild.abort(move k)
                     if to is .Some(t) { .Redirected(t.clone()) } else { .Nothing }

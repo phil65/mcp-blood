@@ -290,6 +290,14 @@ test "a redirect is awaited at the address it names" {
     }
 }
 
+test "only the answer to this login ends the wait for it" {
+    assert query_of("https://a.example/authorize?state=s%20t&x=1#f") == "state=s%20t&x=1" && query_of("http://127.0.0.1/callback") == ""
+    let ticket = query_value(query_of("https://a.example/authorize?x=1&state=s%20t"), "state")
+    assert is_answer("code=c&state=s+t", ticket) && is_answer("state=s%20t&error=access_denied", ticket)
+    for q in ["", "x=1", "code=c", "state=s+t", "code=c&state=other", "error=e&state="] { assert !is_answer(q, ticket) }
+    assert is_answer("code=c&state=any", .None) && !is_answer("code=c", .None) && !is_answer("state=any", .None)
+}
+
 test "a DER signature becomes 64 bytes" {
     // r has a leading zero, s is short.
     let der: Vec<u8> = [0x30, 0x26, 0x02, 0x21, 0x00]
@@ -391,6 +399,29 @@ test "nobody cancels the requests of others" {
     assert s.next_event() is .Some(.Call { req, .. }) && s.is_open(req.key)
 }
 
+test "what a header repeats is in the body once" {
+    let tool: Tool = std.json.decode<Tool>("{\"name\":\"x\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"b\":{\"type\":\"integer\",\"x-mcp-header\":\"B\"}}}}}}")?
+    let s = test_server()
+    s.declare_tools([tool])?
+    let h = HttpCore.new(HttpConfig {}, "seed")
+    let a = h.connected()
+    let good = "\"name\":\"x\",\"arguments\":{\"a\":{\"b\":7}},"
+    let head = "Mcp-Name: x\r\nMcp-Param-B: 7\r\n"
+    for more in [
+        "\"name\":\"y\",$good", "$good\"name\":\"y\",", "\"n\\u0061me\":\"y\",$good", "$good\"arguments\":{\"a\":{\"b\":8}},", "$good\"_meta\":{},",
+        good.replace("{\"b\":7}", "{\"b\":7},\"a\":{\"b\":8}"), good.replace("\"b\":7", "\"b\":7,\"b\":8"),
+    ] {
+        let r = over(mut h, mut s, a, versioned(1, "tools/call", more).replace("Mcp-Name: x\r\n", head), .None)
+        assert r.starts_with("HTTP/1.1 400") && r.contains("-32602") && r.contains("more than once")
+        assert s.next_event().is_none()
+    }
+    let meta = META.replace("\"$META_VERSION\":", "\"$META_VERSION\":\"$LATEST\",\"$META_VERSION\":")
+    let odd = posted("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{$good$meta}}", "MCP-Protocol-Version: $LATEST\r\nMcp-Method: tools/call\r\n$head")
+    assert over(mut h, mut s, a, odd, .None).contains("more than once") && s.next_event().is_none()
+    assert over(mut h, mut s, a, versioned(1, "tools/call", good).replace("Mcp-Name: x\r\n", head), .None) == ""
+    assert s.next_event() is .Some(.Call { req, call: .CallTool(p) }) && p.name == "x" && s.is_open(req.key)
+}
+
 test "a client that does not read is made to wait" {
     let s = test_server()
     let h = HttpCore.new(HttpConfig {}, "seed")
@@ -429,6 +460,34 @@ test "a long answer is no reason to hang up, a pile of them is" {
     }
     // The first is what it did not read, the last one does not count.
     assert n == 4
+}
+
+test "answered streams are kept, but not without limit" {
+    let s = test_server()
+    let h = HttpCore.new(HttpConfig {}, "seed")
+    let a = h.connected()
+    let head = "Mcp-Session-Id: ${opened(mut h, mut s, a, "2025-06-18")}\r\n"
+    let long = std.text.join(Vec.filled(KEPT / 4096, std.text.join(Vec.filled(64, "0123456789abcdef"), "")), "")
+    let ids: Vec<str> = Vec.new()
+    for n in 0..8 {
+        h.set_time(n)
+        let _ = over(mut h, mut s, a, posted("{\"jsonrpc\":\"2.0\",\"id\":$n,\"method\":\"tools/call\",\"params\":{\"name\":\"x\",\"_meta\":{\"progressToken\":1}}}", head), .None)
+        let .Some(.Call { req, .. }) = s.next_event() else { continue }
+        s.progress(req.key, 1.0)
+        h.route(mut s)
+        let first = out_of(mut h, a)
+        ids.push(cut(first[(first.find("id: ") ?? 0) + 4..first.len()].clone(), "\n"))
+        s.reply(req.key, text_result(long))
+        h.route(mut s)
+        let _ = h.wrote(a, h.pending(a).len())
+        assert h.tick(n, mut s).len() == 0
+    }
+    // Each is a quarter of what is kept, and a little more.
+    for i in 0..ids.len() {
+        let r = over(mut h, mut s, a, "GET /mcp HTTP/1.1\r\nHost: localhost\r\n${head}Last-Event-ID: ${ids[i]}\r\n\r\n", .None)
+        assert r.starts_with(if i < 5 { "HTTP/1.1 400" } else { "HTTP/1.1 200" }) && (i < 5 || r.len() > long.len())
+    }
+    assert ids.len() == 8
 }
 
 test "an answer to HEAD has no body" {

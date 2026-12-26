@@ -491,9 +491,7 @@ priv fn ask_user<S>(o: OAuth, place: Place, who: Registration, scopes: Vec<str>,
         .Stop => fail CallError.Stopped
         _ => fail denied("nobody logged in")
     }
-    let mark = back.find("?") ?? back.len()
-    let query = back[std.num.min(mark + 1, back.len())..back.len()].clone()
-    query = cut(query, "#")
+    let query = query_of(back)
     if query_value(query, "state") != .Some(ticket) { fail denied("the answer to the login is not for this request") }
     // Before anything else in the answer counts: it may come from another server.
     let iss = query_value(query, "iss")
@@ -509,6 +507,11 @@ priv fn add_query(mut url: str, key: str, value: str) {
     url.push(key)
     url.push("=")
     std.url.encode_component(mut url, value)
+}
+
+priv fn query_of(url: str) -> str {
+    let mark = url.find("?") ?? url.len()
+    cut(url[std.num.min(mark + 1, url.len())..url.len()], "#")
 }
 
 priv fn query_value(query: str, key: str) -> Option<str> { (try std.url.query_param(query, key)).ok() }
@@ -710,6 +713,8 @@ priv fn client_assertion(pem: str, client_id: str, issuer: str) -> str needs { s
 
 priv struct Awaited {
     path: str
+    /// The `state` of the login.
+    ticket: Option<str>
     query: Option<str>
     port: u16
     ticks: u64
@@ -717,18 +722,21 @@ priv struct Awaited {
 
 /// Waits for the browser to come back from a login, and gives the address it came to: the answer to
 /// [[ClientEvent.Authorize]]. `redirect_uri` is the one in [[OAuthConfig]], on this computer; open
-/// the browser first.
-pub fn await_redirect(redirect_uri: str, timeout_ms: u64) -> str
+/// the browser first. `login` is the URL of that event: only the answer to it counts. Without it, any that looks
+/// like the answer to a login does.
+pub fn await_redirect(redirect_uri: str, timeout_ms: u64, login: str = "") -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { CallError } {
     let (origin, path) = split_url(redirect_uri)?
     let colon: u64 = origin.rfind(":") ?? 0
     let port: u64 = std.num.parse_u64(origin[colon + 1..origin.len()]) ?? 0
     if !is_local(redirect_uri) || port == 0 || port > 65_535 { fail denied("$redirect_uri is not a port on this computer") }
     let config = HttpConfig { address: loopback(origin, port.to_u16()) }
-    let state = Awaited { path: path.clone(), query: .None, port: port.to_u16(), ticks: timeout_ms / 100 }
+    let state = Awaited { path: path.clone(), ticket: query_value(query_of(login), "state"), query: .None, port: port.to_u16(), ticks: timeout_ms / 100 }
     let server = Server.new(Implementation { name: "login", version: "1" }, ServerCapabilities {})
     let r: Result<(), std.sys.IoError> = try serve_http_with(config, mut server, mut state, { mut s, move r => {
         if r.method != "GET" || cut_slash(r.path) != s.path { return .Answer(HttpAnswer { status: 404 }) }
+        // Any page in the browser can send a request here.
+        if !is_answer(r.query, s.ticket) { return .Answer(HttpAnswer { status: 400, content_type: "text/plain", body: "This is not the answer to the login." }) }
         if s.query.is_none() { s.query = .Some(r.query.clone()) }
         .Answer(HttpAnswer { status: 200, content_type: "text/html; charset=utf-8", body: "<!doctype html><title>Done</title><p>You can close this page and go back to the app." })
     } }, { mut s, move e, mut server => {
@@ -747,6 +755,12 @@ pub fn await_redirect(redirect_uri: str, timeout_ms: u64) -> str
 /// Where a browser that is sent to `origin` connects to.
 priv fn loopback(origin: str, port: u16) -> std.sys.SocketAddr {
     if origin.contains("://[") { .V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port } } else { .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port } }
+}
+
+/// Whether a redirect with this query ends the login with the `state` in `ticket`, or any login.
+priv fn is_answer(query: str, ticket: Option<str>) -> bool {
+    let theirs = query_value(query, "state")
+    theirs.is_some() && (ticket.is_none() || theirs == ticket) && (query_value(query, "code").is_some() || query_value(query, "error").is_some())
 }
 
 priv fn cut_slash(path: str) -> str {

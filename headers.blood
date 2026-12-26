@@ -82,9 +82,13 @@ priv fn elements(json: str) -> Option<Vec<str>> {
 
 /// The value of a parameter as header text, or `.None` when it is missing, null or not simple.
 priv fn param_text(arguments: str, path: [str]) -> Option<str> {
-    let raw: str = param_raw(arguments, path) ?? "null"
+    simple_text(param_raw(arguments, path))
+}
+
+priv fn simple_text(value: Option<str>) -> Option<str> {
+    let .Some(raw) = value else { return .None }
     if raw == "null" || raw.starts_with("{") || raw.starts_with("[") { return .None }
-    if raw.starts_with("\"") { (try { std.json.decode<str>(raw)? }).ok() } else { .Some(move raw) }
+    if raw.starts_with("\"") { (try { std.json.decode<str>(raw)? }).ok() } else { .Some(raw.clone()) }
 }
 
 /// The JSON of a parameter.
@@ -112,14 +116,40 @@ pub fn header_value(text: str) -> Option<str> {
     (try { std.text.from_utf8_slice(std.enc.base64_decode_vec(std.bytes.of_str(inner), .Standard)?)? }).ok()
 }
 
-/// What `Mcp-Name` has to say for this request, if it needs one.
-priv fn name_header(method: str, params: str) -> Option<str> {
+/// The parameter that `Mcp-Name` repeats, if the method has one.
+priv fn name_key(method: str) -> Option<str> {
     match method {
-        "tools/call" | "prompts/get" => json_text(params, "name"),
-        "resources/read" => json_text(params, "uri"),
-        "tasks/get" | "tasks/update" | "tasks/cancel" => json_text(params, "taskId"),
+        "tools/call" | "prompts/get" => .Some("name"),
+        "resources/read" => .Some("uri"),
+        "tasks/get" | "tasks/update" | "tasks/cancel" => .Some("taskId"),
         _ => .None,
     }
+}
+
+/// What `Mcp-Name` has to say for this request, if it needs one.
+priv fn name_header(method: str, params: str) -> Option<str> { if name_key(method) is .Some(key) { json_text(params, key) } else { .None } }
+
+/// The JSON of these members of an object, in one pass. Each may be there only once: JSON leaves open
+/// which one counts otherwise, and readers differ.
+priv fn single(json: str, keys: [str]) -> Vec<Option<str>> fails { jsonrpc.RpcError } {
+    let out: Vec<Option<str>> = Vec.new()
+    for _ in keys { out.push(.None) }
+    let twice: Option<str> = .None
+    let read: Option<()> = try {
+        let c = std.json.Cursor.new(json)
+        if c.kind()? is .Object {
+            while c.next_field()? is .Some(f) {
+                for i in 0..keys.len() {
+                    if !f.key_eq(keys[i]) { continue }
+                    if out[i].is_some() { twice = .Some(keys[i].clone()) }
+                    out[i] = .Some(std.text.from_utf8_slice(f.value.raw()?)?)
+                }
+            }
+        }
+    }
+    if read.is_none() { fail jsonrpc.RpcError.invalid_params("invalid params") }
+    if twice is .Some(key) { fail jsonrpc.RpcError.invalid_params("invalid params: `$key` is there more than once") }
+    move out
 }
 
 priv fn same_value(header: str, body: str) -> bool {
@@ -132,21 +162,32 @@ priv fn same_value(header: str, body: str) -> bool {
 /// Checks the headers of a request that carries its own protocol version.
 priv fn check_headers(s: Server, h: HttpRequest, r: jsonrpc.Request) fails { jsonrpc.RpcError } {
     let params: str = r.params ?? "{}"
-    let version: Option<str> = if json_field(params, "_meta") is .Some(meta) { json_text(meta, META_VERSION) } else { .None }
+    let named = name_key(r.method)
+    let parts = single(params, ["_meta", named.clone() ?? "name", "arguments"])?
+    let raw: Option<str> = if parts[0] is .Some(meta) { single(meta, [META_VERSION])?[0].clone() } else { .None }
+    let version = string_of(raw)
     // Without a version in the body, that is the error to report.
     let .Some(v) = version else { return }
     same_header(h, "MCP-Protocol-Version", .Some(v.clone()), false)?
     if v != LATEST { return }
     same_header(h, "Mcp-Method", .Some(r.method.clone()), false)?
-    let name = name_header(r.method, params)
+    let name: Option<str> = if named.is_some() { string_of(parts[1]) } else { .None }
     if name is .Some(n) { same_header(h, "Mcp-Name", .Some(n.clone()), false)? }
     if r.method == "tools/call" {
-        let arguments: str = json_field(params, "arguments") ?? "{}"
-        for p in s.param_headers.get_cloned(name ?? "") ?? [] {
-            same_header(h, "Mcp-Param-${p.name}", param_text(arguments, p.path), !(param_raw(arguments, p.path) ?? "").starts_with("\""))?
+        let wanted = s.param_headers.get_cloned(name ?? "") ?? []
+        let first: Vec<str> = Vec.new()
+        for p in wanted { first.push(p.path[0].clone()) }
+        let arguments: str = parts[2].clone() ?? "{}"
+        let values = single(arguments, first)?
+        for i in 0..wanted.len() {
+            let value: Option<str> = values[i].clone()
+            for key in wanted[i].path[1..wanted[i].path.len()] { if value is .Some(v) { value = single(v, [key.clone()])?[0].clone() } }
+            same_header(h, "Mcp-Param-${wanted[i].name}", simple_text(value), !(value ?? "").starts_with("\""))?
         }
     }
 }
+
+priv fn string_of(raw: Option<str>) -> Option<str> { if raw is .Some(r) { (try std.json.decode<str>(r)).ok() } else { .None } }
 
 priv fn same_header(h: HttpRequest, name: str, body: Option<str>, number: bool) fails { jsonrpc.RpcError } {
     let found: Vec<str> = h.all(name)
