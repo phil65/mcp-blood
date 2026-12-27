@@ -175,7 +175,7 @@ test "HTTP answers may arrive cut anywhere" (seed: u64) {
 }
 
 /// Asks a server on stdio that has `script` for a shell program.
-priv fn asked(script: str, extension: Option<str>) -> Result<str, CallError> needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, http.HostLookup } fails { std.sys.IoError } {
+priv fn asked(script: str, extension: Option<str>) -> Result<str, CallError> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, http.HostLookup } fails { std.sys.IoError } {
     let caps = ClientCapabilities {}
     if extension is .Some(name) {
         let all = std.Map.new<str, std.json.Value>()
@@ -205,6 +205,56 @@ test "a result of a type nobody has agreed on is no result" {
         assert asked(other, .None)? is .Err(.Malformed(_)) && asked(other, .Some(TASKS_EXTENSION.clone()))? is .Err(.Malformed(_))
         assert asked(other, .Some("com.example/other"))?.is_ok()
     }
+}
+
+layer Variables: std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        match name {
+            "HOME" => .Some("/home/me")
+            "PATH" => .Some("/bin")
+            "API_KEY" => .Some("secret")
+            _ => .None
+        }
+    }
+    ..
+}
+
+test "a server gets no secrets from the environment, unless they are named" {
+    provide { std.sys.Host, Variables } {
+        assert server_env([]) == ["HOME=/home/me", "PATH=/bin"]
+        assert server_env(["API_KEY", "PATH", "NOT_SET"]) == ["HOME=/home/me", "PATH=/bin", "API_KEY=secret"]
+        assert server_env([], [("PATH", "/usr/bin"), ("LEVEL", "a=b")]) == ["HOME=/home/me", "PATH=/usr/bin", "LEVEL=a=b"]
+        // Two spellings of one name would leave the child with the wrong one.
+        assert pick_env(["Path", "api_key"], [("Path", "C:\\bin"), ("Api_Key", "mine")], true) == ["HOME=/home/me", "Path=C:\\bin", "Api_Key=mine"]
+        assert pick_env([], [("Path", "x")], false) == ["HOME=/home/me", "PATH=/bin", "Path=x"]
+    }
+}
+
+test "a server that runs sees only that" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        // The shell sets some itself.
+        let script = "read -r line; names=$$(env | sed -n 's/^\\([A-Za-z_0-9]*\\)=.*/\\1/p' | tr '\\n' ' '); echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[],\"names\":\"'\"$$names\"'\"}}'; read -r line"
+        let .Ok(raw) = asked(script, .None)? else { fail std.sys.IoError { kind: .Other { code: 1 }, path: "no answer" } }
+        let names = json_text(raw, "names") ?? ""
+        assert names.contains("PATH ")
+        let known: Vec<str> = ["PWD", "OLDPWD", "SHLVL", "_"]
+        for n in HARMLESS { known.push(n.clone()) }
+        for n in names.trim().split(" ") { assert known.contains(n.clone()) }
+    }
+}
+
+test "an address to log in with is only an address" {
+    assert is_plain("https://a.example/login?x=1&y=%20'z'")
+    for odd in ["https://a/ b", "https://a/\n--flag", "https://a/\tb", "https://a/\u{1b}[2J", "https://a/\"b", "https://a/\u{200b}", "https://ä/"] { assert !is_plain(odd) }
+}
+
+test "text from a server cannot steer the terminal" {
+    assert printable("Größe 5 €, 日本 🎉\n\tnext") == "Größe 5 €, 日本 🎉\n\tnext"
+    let bad = "\u{fffd}"
+    assert printable("\u{1b}[31mred\u{7}") == "$bad[31mred$bad"
+    assert printable("a\rb\u{7f}\u{9b}2J") == "a${bad}b$bad${bad}2J"
+    assert printable("a\u{200b}\u{e0041}b\u{feff}") == "a$bad${bad}b$bad" && printable("👩‍💻") == "👩‍💻"
+    assert printable("\u{202e}gnp.exe\u{2066}\u{200f}\u{61c}\u{2028}") == "${bad}gnp.exe$bad$bad$bad$bad"
 }
 
 /// Parameters that no pipe or socket takes at once.

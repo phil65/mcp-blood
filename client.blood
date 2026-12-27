@@ -183,10 +183,69 @@ pub fn Client.http(url: str, config: ClientConfig) -> Client { new_client(config
 
 /// Starts a server and talks to it over its stdin and stdout. What it writes to stderr appears on
 /// the stderr of this program. Call [[Client.connect]] next.
-pub fn Client.stdio(cmd: std.sys.Command, config: ClientConfig) -> Client needs { std.sys.Process } fails { std.sys.IoError } {
+///
+/// Of this program's environment, the server gets only what [[server_env]] passes on: the rest may hold
+/// secrets that are none of its business. To give it more, set `cmd.env` yourself.
+pub fn Client.stdio(cmd: std.sys.Command, config: ClientConfig) -> Client needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let options = std.sys.SpawnOptions.piped()
     options.stderr = .Inherit
-    new_client(config, .Stdio, .Some(std.sys.spawn_io(cmd, options)?), "")
+    let start = cmd.clone()
+    if start.env.is_none() { start.env = .Some(server_env([])) }
+    new_client(config, .Stdio, .Some(std.sys.spawn_io(start, options)?), "")
+}
+
+/// What programs need to run at all, on Unix and on Windows.
+priv const HARMLESS: [str; 28] = [
+    "HOME", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "PATH", "SHELL", "TERM", "TMPDIR", "TZ", "USER",
+    "APPDATA", "COMSPEC", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA", "OS", "PATHEXT", "PROCESSOR_ARCHITECTURE", "PROGRAMDATA", "PROGRAMFILES",
+    "SYSTEMDRIVE", "SYSTEMROOT", "TEMP", "TMP", "USERNAME", "USERPROFILE", "WINDIR",
+]
+
+/// Whether both name the same variable. On Windows `Path` is `PATH`.
+priv fn same_name(a: str, b: str, windows: bool) -> bool { a == b || (windows && std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b)) }
+
+/// The environment for a server on this computer: the variables that programs need to run, those named in `also`, and
+/// `more`, which wins.
+///
+/// ```
+/// let cmd = std.sys.argv_command(["npx", "-y", "some-server"])
+/// cmd.env = .Some(mcp.server_env(["GITHUB_TOKEN"], [("LOG_LEVEL", "debug")]))
+/// ```
+pub fn server_env(also: [str], more: [(str, str)] = []) -> Vec<str> needs { std.sys.Env } { pick_env(also, more, std.os.windows()) }
+
+priv fn pick_env(also: [str], more: [(str, str)], windows: bool) -> Vec<str> needs { std.sys.Env } {
+    let names: Vec<str> = Vec.new()
+    for n in HARMLESS { names.push(n.clone()) }
+    for n in also {
+        let twice = false
+        for had in names { if same_name(had, n, windows) { twice = true } }
+        if !twice { names.push(n.clone()) }
+    }
+    let out: Vec<str> = Vec.new()
+    for n in names {
+        let given = false
+        for (key, _) in more { if same_name(key, n, windows) { given = true } }
+        if given { continue }
+        if std.sys.Env.var(n) is .Some(value) { out.push("$n=$value") }
+    }
+    for (key, value) in more { out.push("$key=$value") }
+    out
+}
+
+/// Text from a server, safe to show in a terminal: without control characters, other than line breaks and tabs, without
+/// the marks that turn the direction of writing, and without characters that nobody sees. Each could make it look like
+/// something else.
+pub fn printable(text: str) -> str {
+    let out = ""
+    for n: u32 in text.chars() {
+        let control = (n < 0x20 && n != 0x0a && n != 0x09) || (n >= 0x7f && n < 0xa0)
+        let turns = n == 0x061c || n == 0x200e || n == 0x200f || (n >= 0x2028 && n <= 0x202e) || (n >= 0x2066 && n <= 0x2069)
+        // Letters that only a model reads (U+E0000 on) among them. What joins emoji and scripts (U+200C, U+200D) stays.
+        let hidden = n == 0x200b || (n >= 0x2060 && n <= 0x2064) || (n >= 0x206a && n <= 0x206f) || n == 0xfeff || (n >= 0xfff9 && n <= 0xfffb)
+            || (n >= 0xe0000 && n <= 0xe007f)
+        if control || turns || hidden { out.push("\u{fffd}") } else { out.push_char(std.text.Char(n)) }
+    }
+    out
 }
 
 /// Lets another task stop the call that runs, by cancelling `source`. Calls after that fail too, until

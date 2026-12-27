@@ -11,7 +11,7 @@ An experiment, written against Blood 0.0.24, which still changes with every rele
 In your `package.blood`, with the grants that Blood wants for what the library itself uses:
 
 ```blood
-deps: [Dep { name: "mcp", source: .Git { url: "https://github.com/phil65/mcp-blood", branch: "main" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }]
+deps: [Dep { name: "mcp", source: .Git { url: "https://github.com/phil65/mcp-blood", branch: "main" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }]
 grants: [
     Grant { via: ["mcp", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     Grant { via: ["mcp", "http.tls"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -77,6 +77,16 @@ blood build --dev mcp.list_tools.main -o build/list-tools
 build/list-tools https://learn.microsoft.com/api/mcp
 build/list-tools uvx mcp-server-time
 ```
+
+`mcp.Client.stdio(std.sys.argv_command(["npx", "-y", "some-server"]), config)` starts a server on this computer. Of your
+environment it gets only what programs need to run, such as `PATH` and `HOME`: the rest may hold secrets. Name what else
+it should have:
+
+```blood
+cmd.env = .Some(mcp.server_env(["GITHUB_TOKEN"]))
+```
+
+What a server says is not to be trusted. `mcp.printable(text)` takes out what could steer a terminal.
 
 ### Logging in
 

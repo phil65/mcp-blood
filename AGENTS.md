@@ -32,6 +32,8 @@ MCP servers and clients in Blood. `blood guide` prints the language guide.
 - Request IDs are unique only within a session, never across clients.
 - `base64_str(.., .Url)` pads with `=`; tokens and PKCE need `b64`.
 
+[`IDEAS.md`](IDEAS.md) holds what could be done next.
+
 `.repodeck.toml` lists the upstream sources to watch, with their pins, for
 [repodeck](https://github.com/phil65/repodeck).
 
