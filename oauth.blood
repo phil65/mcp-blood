@@ -474,6 +474,7 @@ priv fn ask_user<S>(o: OAuth, place: Place, who: Registration, scopes: Vec<str>,
     let hash = std.crypto.sha256(verifier)
     // Something will open it, and that may do more with it than a browser.
     let to = cut(safe(place.authorize, local)?, "#")
+    if !is_plain(to) { fail denied("${place.issuer} has no usable address to log in") }
     add_query(mut to, "response_type", "code")
     add_query(mut to, "client_id", who.client_id)
     add_query(mut to, "redirect_uri", o.config.redirect_uri)
@@ -500,6 +501,14 @@ priv fn ask_user<S>(o: OAuth, place: Place, who: Registration, scopes: Vec<str>,
     if query_value(query, "error") is .Some(e) { fail denied("the login failed: $e ${query_value(query, "error_description") ?? ""}") }
     let .Some(code) = query_value(query, "code") else { fail denied("the login gave no code") }
     (code, verifier)
+}
+
+/// Whether an address holds only what one may hold: no spaces, line breaks or quotes, which the program that opens it
+/// could take for something else.
+priv fn is_plain(url: str) -> bool {
+    let bytes: [u8] = url
+    for b in bytes { if b <= ' ' || b >= 0x7f || b == '"' || b == '<' || b == '>' || b == '\\' || b == '`' { return false } }
+    true
 }
 
 priv fn add_query(mut url: str, key: str, value: str) {
