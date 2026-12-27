@@ -1,0 +1,209 @@
+/// Writes what `@derive(mcp.Tools)` and `@derive(mcp.Schema)` stand for. All of it runs while compiling.
+namespace mcp.typed
+
+priv fn no(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+priv fn used(s: std.meta.Schema, name: str) -> std.meta.Def fails { std.meta.Refused } { std.meta.declared_use(s, "mcp.typed.$name")? }
+
+/// `ListFiles` is `list_files`, and `HTTPGet` is `http_get`.
+priv fn snake(name: str) -> str {
+    let b: [u8] = name
+    let out = std.bytes.Bytes.new()
+    for i in 0..b.len() {
+        let upper = b[i] >= 'A' && b[i] <= 'Z'
+        if upper && i > 0 && b[i - 1] != '_' {
+            let after_word = !(b[i - 1] >= 'A' && b[i - 1] <= 'Z')
+            let before_word = i + 1 < b.len() && b[i + 1] >= 'a' && b[i + 1] <= 'z'
+            if after_word || before_word { out.push_byte('_') }
+        }
+        out.push_byte(if upper { b[i] + 32 } else { b[i] })
+    }
+    out.to_str() ?? name.clone()
+}
+
+priv fn json_list(names: Vec<str>) -> str { std.json.encode(names) }
+
+/// A default as JSON.
+priv fn literal(field: str, l: std.meta.Literal) -> str fails { std.meta.Refused } {
+    match l {
+        .Bool { value } => "$value"
+        .Str { value } => std.json.encode(value)
+        .Int { high, low } => {
+            let negative = high == -1 && low > std.i64.MAX.to_u64()
+            if high != 0 && !negative { fail no(field, "this default has more than 64 bits") }
+            if negative { "${low.to_i64()}" } else { "$low" }
+        }
+        .U8 { value } => "$value"
+        .U16 { value } => "$value"
+        .U32 { value } => "$value"
+        .U64 { value } => "$value"
+        .I32 { value } => "$value"
+        .I64 { value } => "$value"
+        .F64 { bits } | .Float { bits } => {
+            if !std.f64.from_bits(bits).is_finite() { fail no(field, "JSON has no number for this default") }
+            std.json.encode(std.f64.from_bits(bits))
+        }
+        _ => fail no(field, "this default has no JSON; take an Option, or a text, a number or a bool")
+    }
+}
+
+/// Whether a value of type `ty` can hold a `target`: its schema would have no end.
+priv fn holds(s: std.meta.Schema, ty: std.meta.Ty, target: std.meta.Def, depth: u64) -> bool {
+    if depth == 0 { return true }
+    match std.meta.ty_node(s, ty) {
+        .SelfType => true
+        .Named { def, args } => {
+            if def.id == target.id { return true }
+            for a in args { if holds(s, a, target, depth - 1) { return true } }
+            let info = std.meta.def_info(s, def)
+            for a in info.type_args { if holds(s, a, target, depth - 1) { return true } }
+            if info.path.starts_with("std.") || info.generic_path.starts_with("std.") { return false }
+            let .Struct { fields, .. } = info.shape else { return false }
+            for f in fields { if holds(s, f.ty, target, depth - 1) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// The schema of an object with these fields, and how to read them from the value `from`.
+priv struct Object { schema: std.meta.Expr, fields: Vec<std.meta.FieldInit>, check: std.meta.Expr }
+
+priv fn object_of(s: std.meta.Schema, mut b: std.meta.Builder, schema: std.meta.Def, fields: Vec<std.meta.Field>, from: std.meta.Expr) -> Object fails { std.meta.Refused } {
+    let member = used(s, "member")?
+    let need = used(s, "need")?
+    let may = used(s, "may")?
+    let or = used(s, "or")?
+    let members: Vec<std.meta.Expr> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    let names: Vec<str> = []
+    let required: Vec<str> = []
+    for f in fields {
+        if holds(s, f.ty, s.target, 16) { fail no(f.name, "a type that contains itself has a schema without end; take a std.json.Value") }
+        if f.refined.is_some() { fail no(f.name, "the rule of a refined type would not reach the model; take its base type and check it yourself") }
+        names.push(f.name.clone())
+        let inner = std.meta.instance_item(s, f.ty, "std.Option")
+        let ty = inner ?? f.ty
+        let name = std.meta.str_lit(mut b, f.name)
+        let more = if f.doc.trim() == "" { "" } else { ",\"description\":${std.json.encode(f.doc.trim().clone())}" }
+        let value = match f.r#default {
+            .Required => if inner.is_some() { quote { $may::<$(ty)>($from, $name)? } } else {
+                required.push(f.name.clone())
+                quote { $need::<$(ty)>($from, $name)? }
+            }
+            .Literal { value } => {
+                if inner.is_some() { fail no(f.name, "an Option needs no default: without a value it is `.None`") }
+                let text = literal(f.name, value)?
+                more.push(",\"default\":$text")
+                let otherwise = std.meta.str_lit(mut b, text)
+                quote { $or::<$(ty)>($from, $name, $otherwise)? }
+            }
+            .Computed => fail no(f.name, "a default has to be a text, a number or a bool, so that the model sees it")
+        }
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value })
+        let inside = std.meta.trait_call_typed(mut b, schema, "schema", [ty], [])
+        let extra = std.meta.str_lit(mut b, more)
+        members.push(quote { $member($name, $inside, $extra) })
+    }
+    let object = used(s, "object")?
+    let known = used(s, "known")?
+    let must = std.meta.str_lit(mut b, json_list(required))
+    let all: Vec<std.meta.Expr> = []
+    for n in names { all.push(std.meta.str_lit(mut b, n)) }
+    Object { schema: quote { $object([..$members], $must) }, fields: inits, check: quote { $known($from, [..$all])? } }
+}
+
+priv fn impl_of(name: str, body: std.meta.Expr) -> std.meta.ImplFn { std.meta.ImplFn { name: name.clone(), overflow: .Default, body } }
+
+@budget(max_steps: 50_000_000)
+pub fn derive_tools(s: std.meta.Schema) -> std.meta.DerivePlan { try { plan_tools(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } } }
+
+@budget(max_steps: 50_000_000)
+pub fn derive_schema(s: std.meta.Schema) -> std.meta.DerivePlan { try { plan_schema(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } } }
+
+/// The hints that were given, as the JSON of a `ToolAnnotations`.
+priv fn hints(attrs: Vec<std.meta.AttrArg>) -> str fails { std.meta.Refused } {
+    let all: Vec<str> = []
+    for (key, hint) in [("read_only", "readOnlyHint"), ("destructive", "destructiveHint"), ("idempotent", "idempotentHint"), ("open_world", "openWorldHint")] {
+        if std.meta.has_attr(attrs, key)? { all.push("\"$hint\":${std.meta.attr_bool(attrs, key)?}") }
+    }
+    "{${std.text.join(all, ",")}}"
+}
+
+priv fn plan_tools(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let .Enum { linear: false, variants } = info.shape else { fail no("", "mcp.Tools is for an enum: each variant is a tool") }
+    if info.type_args.len() > 0 || info.generic_path != "" { fail no("", "mcp.Tools cannot be derived for a generic enum") }
+    let b = std.meta.builder(s)
+    let schema = std.meta.declared_use(s, "mcp.Schema")?
+    let tool = used(s, "tool")?
+    let wanted = std.meta.param(mut b, 0)
+    let given = std.meta.param(mut b, 1)
+    let listed: Vec<std.meta.Expr> = []
+    let arms: Vec<std.meta.MatchArm> = []
+    let names: Vec<str> = []
+    for v in variants {
+        if v.positional { fail no(v.name, "the arguments of a tool need names: write `${v.name} { .. }`") }
+        if v.doc.trim() == "" { fail no(v.name, "a tool needs a doc comment: models choose it by its description") }
+        let name = std.meta.attr_str(v.attrs, "name", "")?
+        if name == "" { name = snake(v.name) }
+        if names.contains(name) { fail no(v.name, "two tools are called $name") }
+        names.push(name.clone())
+        let o = object_of(s, mut b, schema, v.fields, given)?
+        let name_text = std.meta.str_lit(mut b, name)
+        let title = std.meta.str_lit(mut b, std.meta.attr_str(v.attrs, "title", "")?)
+        let about = std.meta.str_lit(mut b, v.doc.trim().clone())
+        let hint = std.meta.str_lit(mut b, hints(v.attrs)?)
+        let drawn = o.schema
+        listed.push(quote { $tool($name_text, $title, $about, $hint, $drawn) })
+        let made = std.meta.push_expr(mut b, .EnumInit { ty: s.target, type_args: [], variant: v.name.clone(), fields: o.fields.clone() })
+        let check = o.check
+        let pat = std.meta.str_pat(mut b, name)
+        arms.push(std.meta.arm(mut b, pat, quote { $check; std.Option.Some { value: $made } }))
+    }
+    let other = std.meta.wild_pat(mut b)
+    arms.push(std.meta.arm(mut b, other, quote { std.Option.None }))
+    let fns: Vec<std.meta.ImplFn> = [impl_of("tools", quote { [..$listed] }), impl_of("read", quote { match $wanted { ..$arms } })]
+    .Emit { types: b.types, pats: b.pats, exprs: b.exprs, fns }
+}
+
+priv fn plan_schema(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    if info.type_args.len() > 0 || info.generic_path != "" { fail no("", "mcp.Schema cannot be derived for a generic type") }
+    let b = std.meta.builder(s)
+    let from = std.meta.param(mut b, 0)
+    let fns: Vec<std.meta.ImplFn> = match info.shape {
+        .Struct { linear: false, fields } => {
+            if std.meta.is_positional(fields) { fail no("", "mcp.Schema needs fields with names") }
+            let o = object_of(s, mut b, s.trait_def, fields, from)?
+            let made = std.meta.push_expr(mut b, .StructInit { ty: s.target, type_args: [], fields: o.fields.clone() })
+            let check = o.check
+            [impl_of("schema", o.schema), impl_of("read", quote { $check; $made })]
+        }
+        .Enum { linear: false, variants } => {
+            if variants.len() == 0 { fail no("", "there is nothing to choose from") }
+            let names: Vec<str> = []
+            let arms: Vec<std.meta.MatchArm> = []
+            for v in variants {
+                if v.fields.len() > 0 { fail no(v.name, "a choice cannot have fields; take a struct with an Option for each") }
+                let name = snake(v.name)
+                if names.contains(name) { fail no(v.name, "two choices are called $name") }
+                names.push(name.clone())
+                let value = std.meta.enum_unit(mut b, s.target, v.name)
+                let pat = std.meta.str_pat(mut b, name)
+                arms.push(std.meta.arm(mut b, pat, value))
+            }
+            let words = used(s, "words")?
+            let word = used(s, "word")?
+            let no_word = used(s, "no_word")?
+            let list = std.meta.str_lit(mut b, json_list(names))
+            let error = quote { $no_word($list) }
+            let stop = std.meta.push_expr(mut b, .Fail { value: error })
+            let other = std.meta.wild_pat(mut b)
+            arms.push(std.meta.arm(mut b, other, stop))
+            [impl_of("schema", quote { $words($list) }), impl_of("read", quote { match $word($from)? { ..$arms } })]
+        }
+        _ => fail no("", "mcp.Schema can be derived for a struct, or an enum without fields")
+    }
+    .Emit { types: b.types, pats: b.pats, exprs: b.exprs, fns }
+}
