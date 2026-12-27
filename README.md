@@ -27,18 +27,23 @@ Your handler gets typed events and answers them, at once or later. The same hand
 clients of every revision.
 
 ```blood
-@derive(std.Json)
-struct Echo { text: str }
+@derive(mcp.Tools)
+enum Call {
+    /// Says it again.
+    Echo {
+        /// What to say.
+        text: str
+    }
+}
 
 fn on(mut state: State, move event: mcp.ServerEvent, mut server: mcp.Server) {
     let .Call { req, call } = event else { return }
     match call {
-        .ListTools(_) => server.reply(req.key, mcp.ListToolsResult { tools: state.tools.clone() })
+        .ListTools(_) => server.reply(req.key, mcp.ListToolsResult { tools: mcp.tools_of<Call>() })
         .CallTool(p) => {
-            let args: Result<Echo, mcp.BadArguments> = try p.read()
-            match args {
-                .Ok(a) => server.reply(req.key, mcp.text_result(a.text))
-                .Err(e) => server.tool_error(req.key, e.why)
+            let .Some(tool) = server.read_tool<Call>(req, p) else { return }
+            match tool {
+                .Echo { text } => server.reply(req.key, mcp.text_result(text))
             }
         }
         _ => server.reject(req.key, jsonrpc.RpcError.new(-32601, "not supported"))
@@ -49,6 +54,13 @@ fn on(mut state: State, move event: mcp.ServerEvent, mut server: mcp.Server) {
 `mcp.serve_stdio(mut server, mut state, on)` or `mcp.serve_http(config, mut server, mut state, on)` runs it.
 [`examples/echo_server.blood`](examples/echo_server.blood) is the whole program;
 [`examples/everything_server.blood`](examples/everything_server.blood) uses every feature.
+
+Each variant is a tool, and its fields are the arguments. Doc comments become descriptions, which every tool needs. A
+field may be left out if it is an `Option` or has a default. Fields are text, numbers, `bool`, `Vec`, any JSON as a
+`std.json.Value`, or types with `@derive(mcp.Schema)`: structs, and enums without fields. `@mcp.Tools(name: "…",
+title: "…", read_only: true)` says more about a tool. `read_tool` answers calls that do not fit, in words the model can
+learn from. For tools that are only known when the server runs, `mcp.new_tool` takes a schema as text, and `p.read()`
+gives the arguments as any type with `std.Json`.
 
 - `server.ask` asks the user or the model for input during a call, in the way the client's revision has for it.
 - `server.progress`, `server.log`, `server.wake_after` and `server.tools_changed` do what they say.

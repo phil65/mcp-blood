@@ -1,0 +1,152 @@
+/// What the code calls that `@derive(mcp.Tools)` and `@derive(mcp.Schema)` write, and the types that JSON has itself.
+namespace mcp.typed
+
+/// `hints` is a [[mcp.ToolAnnotations]] as JSON.
+pub fn tool(name: str, title: str, description: str, hints: str, schema: str) -> mcp.Tool {
+    mcp.Tool {
+        name: name.clone(), title: if title == "" { .None } else { .Some(title.clone()) }, description: .Some(description.clone()),
+        annotations: if hints == "{}" { .None } else { (try std.json.decode<mcp.ToolAnnotations>(hints)).ok() },
+        input_schema: std.json.decode<std.json.Value>(schema) ?? std.json.object().finish(),
+    }
+}
+
+/// `required` is a JSON list of names.
+pub fn object(members: Vec<str>, required: str) -> str {
+    let more = if required == "[]" { "" } else { ",\"required\":$required" }
+    "{\"type\":\"object\",\"properties\":{${std.text.join(members, ",")}}$more,\"additionalProperties\":false}"
+}
+
+/// One property. `more` holds further keywords, each after a comma. A `schema` written by hand that is no JSON object
+/// counts as one that takes anything, which is better than a list of tools that nobody can read.
+pub fn member(name: str, schema: str, more: str) -> str {
+    let whole = schema.trim().clone()
+    let inside = ""
+    if whole.starts_with("{") && (try std.json.decode<std.json.Value>(whole)).is_ok() { inside = whole[1..whole.len() - 1].trim().clone() }
+    let all = if inside == "" && more != "" { more[1..more.len()].clone() } else { "$inside$more" }
+    "${std.json.encode(name)}:{$all}"
+}
+
+/// Refuses members that nobody would look at: a model that misspells an optional argument has to hear of it.
+pub fn known(v: std.json.Value, names: Vec<str>) fails { mcp.BadArguments } {
+    let .Object { keys, .. } = v else { fail mcp.BadArguments { why: "expected an object" } }
+    for i in 0..keys.len() {
+        let k: str = keys[i].clone()
+        if !names.contains(k) {
+            let all = if names.len() == 0 { "there are none" } else { "there is ${std.text.join(names, ", ")}" }
+            fail mcp.BadArguments { why: "unknown property `$k` ($all)" }
+        }
+    }
+}
+
+pub fn need<T: mcp.Schema>(v: std.json.Value, name: str) -> T fails { mcp.BadArguments } {
+    let .Some(m) = v.get_view(name) else { fail mcp.BadArguments { why: "`$name` is missing" } }
+    T.read(m) catch { mcp.BadArguments { why } => fail mcp.BadArguments { why: "`$name`: $why" } }
+}
+
+/// The argument, unless it is left out. Models like to send `null` for what they leave out, so that counts as well,
+/// other than for a type that takes `null`.
+pub fn may<T: mcp.Schema>(v: std.json.Value, name: str) -> Option<T> fails { mcp.BadArguments } {
+    let .Some(m) = v.get_view(name) else { return .None }
+    if m is .Null { return (try T.read(m)).ok() }
+    .Some(need<T>(v, name)?)
+}
+
+/// `otherwise` is the default, as JSON.
+pub fn or<T: mcp.Schema>(v: std.json.Value, name: str, otherwise: str) -> T fails { mcp.BadArguments } {
+    may<T>(v, name)? ?? T.read(std.json.decode<std.json.Value>(otherwise) ?? .Null)?
+}
+
+/// `names` is a JSON list.
+pub fn words(names: str) -> str { "{\"type\":\"string\",\"enum\":$names}" }
+
+pub fn word(v: std.json.Value) -> str fails { mcp.BadArguments } { v.as_str() ?? fail expected("a string") }
+
+pub fn no_word(names: str) -> mcp.BadArguments { expected("one of $names") }
+
+// --- Types that JSON has itself ----------------------------------------------------------------
+
+priv fn expected(what: str) -> mcp.BadArguments { mcp.BadArguments { why: "expected $what" } }
+
+/// Below this, an `f64` is exactly the integer that was sent.
+priv const EXACT: f64 = 9007199254740992.0
+
+/// An integer from `least` to `most`. For JSON, `2.0` is one too.
+priv fn integer(v: std.json.Value, least: i64, most: i64) -> i64 fails { mcp.BadArguments } {
+    let n: Option<i64> = v.as_i64()
+    if n.is_none() {
+        if v.as_f64() is .Some(f) { if f.floor() == f && f.abs() < EXACT { n = .Some(f.to_i64()) } }
+    }
+    if n is .Some(x) { if x >= least && x <= most { return x } }
+    fail expected("an integer from $least to $most")
+}
+
+priv fn integers(least: i64, most: i64) -> str { "{\"type\":\"integer\",\"minimum\":$least,\"maximum\":$most}" }
+
+impl mcp.Schema for i64 {
+    fn schema() -> str { "{\"type\":\"integer\"}" }
+    fn read(v: std.json.Value) -> i64 fails { mcp.BadArguments } { integer(v, std.i64.MIN, std.i64.MAX)? }
+}
+
+impl mcp.Schema for i32 {
+    fn schema() -> str { integers(-2147483648, 2147483647) }
+    fn read(v: std.json.Value) -> i32 fails { mcp.BadArguments } { integer(v, -2147483648, 2147483647)?.to_i32() }
+}
+
+impl mcp.Schema for u64 {
+    fn schema() -> str { "{\"type\":\"integer\",\"minimum\":0}" }
+    fn read(v: std.json.Value) -> u64 fails { mcp.BadArguments } {
+        if v.as_u64() is .Some(n) { return n }
+        let n: i64 = integer(v, 0, std.i64.MAX) catch { mcp.BadArguments { .. } => fail expected("an integer from 0 to ${std.u64.MAX}") }
+        n.to_u64()
+    }
+}
+
+impl mcp.Schema for u32 {
+    fn schema() -> str { integers(0, 4294967295) }
+    fn read(v: std.json.Value) -> u32 fails { mcp.BadArguments } { integer(v, 0, 4294967295)?.to_u32() }
+}
+
+impl mcp.Schema for u16 {
+    fn schema() -> str { integers(0, 65535) }
+    fn read(v: std.json.Value) -> u16 fails { mcp.BadArguments } { integer(v, 0, 65535)?.to_u16() }
+}
+
+impl mcp.Schema for u8 {
+    fn schema() -> str { integers(0, 255) }
+    fn read(v: std.json.Value) -> u8 fails { mcp.BadArguments } { integer(v, 0, 255)?.to_u8() }
+}
+
+impl mcp.Schema for f64 {
+    fn schema() -> str { "{\"type\":\"number\"}" }
+    fn read(v: std.json.Value) -> f64 fails { mcp.BadArguments } {
+        if v.as_f64() is .Some(f) { if f.is_finite() { return f } }
+        fail expected("a number")
+    }
+}
+
+impl mcp.Schema for bool {
+    fn schema() -> str { "{\"type\":\"boolean\"}" }
+    fn read(v: std.json.Value) -> bool fails { mcp.BadArguments } { v.as_bool() ?? fail expected("true or false") }
+}
+
+impl mcp.Schema for str {
+    fn schema() -> str { "{\"type\":\"string\"}" }
+    fn read(v: std.json.Value) -> str fails { mcp.BadArguments } { word(v)? }
+}
+
+impl mcp.Schema for std.json.Value {
+    fn schema() -> str { "{}" }
+    fn read(v: std.json.Value) -> std.json.Value fails { mcp.BadArguments } { v.clone() }
+}
+
+impl<T: mcp.Schema> mcp.Schema for Vec<T> {
+    fn schema() -> str { "{\"type\":\"array\",\"items\":${T.schema()}}" }
+    fn read(v: std.json.Value) -> Vec<T> fails { mcp.BadArguments } {
+        let .List { items } = v else { fail expected("a list") }
+        let out: Vec<T> = Vec.new()
+        for i in 0..items.len() {
+            out.push(T.read(items[i]) catch { mcp.BadArguments { why } => fail mcp.BadArguments { why: "item ${i + 1}: $why" } })
+        }
+        move out
+    }
+}

@@ -10,6 +10,7 @@ MCP servers and clients in Blood. `blood guide` prints the language guide.
 | `http_server.blood`, `headers.blood` | the HTTP side of it, still without I/O; `Mcp-*` headers |
 | `stdio.blood`, `http_loop.blood` | the two loops that do the server's I/O |
 | `tasks.blood` | the server side of the tasks extension |
+| `typed.blood`, `arguments.blood`, `derive.blood` | tools as an enum: the traits, what derived code calls, and the derivers, which run while compiling |
 | `events.blood` | the server side of the events extension, polling only |
 | `client.blood` | the client: versions, calls, tasks, events, both transports, the old HTTP+SSE one |
 | `pipe.blood`, `sse.blood` | HTTP exchanges that can be watched together; event streams |

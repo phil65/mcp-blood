@@ -1,0 +1,82 @@
+/// Tools as an enum: each variant is a tool, its fields are the arguments, and the compiler writes the schemas. The
+/// handler matches on it, so no tool can be forgotten.
+///
+/// ```
+/// @derive(mcp.Tools)
+/// enum Call {
+///     /// Says it again.
+///     Echo {
+///         /// What to say.
+///         text: str
+///         times: u32 = 1
+///     }
+/// }
+///
+/// .ListTools(_) => server.reply(req.key, mcp.ListToolsResult { tools: mcp.tools_of<Call>() })
+/// .CallTool(p) => {
+///     let .Some(tool) = server.read_tool<Call>(req, p) else { return }
+///     match tool { .Echo { text, times } => … }
+/// }
+/// ```
+namespace mcp
+
+/// What `@mcp.Tools(..)` may say about a variant.
+pub struct ToolAttrs {
+    /// The tool's name. Without it, `ListFiles` is `list_files`.
+    pub name: str = ""
+    /// Its name for people.
+    pub title: str = ""
+    /// Hints for clients; see [[ToolAnnotations]].
+    pub read_only: bool = false
+    pub destructive: bool = false
+    pub idempotent: bool = false
+    pub open_world: bool = false
+}
+
+/// Tools that `@derive(mcp.Tools)` makes of an enum. The doc comment of a variant is the description of its tool, which
+/// models choose it by. The type of a field needs [[Schema]]; one that is an `Option` or has a default may be left out.
+@deriver(
+    mcp.typed.derive_tools,
+    attrs: ToolAttrs,
+    uses: [
+        Schema, BadArguments, mcp.typed.tool, mcp.typed.object, mcp.typed.member, mcp.typed.known, mcp.typed.need, mcp.typed.may, mcp.typed.or,
+    ],
+)
+pub trait Tools {
+    fn tools() -> Vec<Tool>
+    /// `.None` if there is no such tool.
+    fn read(name: str, arguments: std.json.Value) -> Option<Self> from {} fails { BadArguments }
+}
+
+/// A type for arguments: text, numbers, `bool`, `Vec`, any JSON as a `std.json.Value`, and what derives this. That can
+/// be a struct, or an enum without fields, whose variants are texts such as `"best_match"`.
+@deriver(
+    mcp.typed.derive_schema,
+    uses: [BadArguments, mcp.typed.object, mcp.typed.member, mcp.typed.known, mcp.typed.need, mcp.typed.may, mcp.typed.or, mcp.typed.words, mcp.typed.word, mcp.typed.no_word],
+)
+pub trait Schema {
+    /// The JSON Schema.
+    fn schema() -> str
+    fn read(v: std.json.Value) -> Self from {} fails { BadArguments }
+}
+
+/// The tools of `T`, for [[ListToolsResult]] and [[Server.declare_tools]].
+pub fn tools_of<T: Tools>() -> Vec<Tool> { T.tools() }
+
+/// The call as a `T`. Without one the request has its answer already: arguments that do not fit are an error the model
+/// can read and learn from, and a tool that does not exist is one for the client.
+pub fn Server.read_tool<T: Tools>(mut s: Server, req: Req, p: CallToolRequestParams) -> Option<T> {
+    let given: std.json.Value = if p.arguments is .Some(a) { a.clone() } else { std.json.object().finish() }
+    let r: Result<Option<T>, BadArguments> = try T.read(p.name, given)
+    match move r {
+        .Ok(.Some(call)) => .Some(move call)
+        .Ok(.None) => {
+            s.reject(req.key, jsonrpc.RpcError.invalid_params("unknown tool: ${p.name}"))
+            .None
+        }
+        .Err(e) => {
+            s.tool_error(req.key, "invalid arguments: ${e.why}")
+            .None
+        }
+    }
+}

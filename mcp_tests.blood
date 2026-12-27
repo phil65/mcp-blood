@@ -945,3 +945,129 @@ test "a server cannot hurry a client, nor hold it up for long" {
     // The cursor may be left out.
     assert std.json.decode<PollEventsResult>("{\"events\":[],\"truncated\":false,\"hasMore\":false,\"nextPollMs\":0}")?.cursor.is_none()
 }
+
+// --- Typed tools --------------------------------------------------------------------------------
+
+@derive(Schema, std.Eq)
+enum Order { Newest, BestMatch }
+
+@derive(Schema, std.Eq)
+struct Range {
+    from: i64
+    /// The end, which is left out.
+    to: Option<i64>
+}
+
+@derive(Tools, std.Eq)
+enum Sample {
+    /// Finds things.
+    @Tools(title: "Find", read_only: true, open_world: false)
+    FindAll {
+        /// What to look for: "a" or "b".
+        words: Vec<str>
+        order: Option<Order>
+        within: Option<Range>
+        limit: u8 = 20
+        prefix: str = "-"
+        exact: bool = false
+    }
+    /// Stops.
+    Stop
+    /// Takes anything.
+    @Tools(name: "any.thing")
+    Raw {
+        /// Anything.
+        value: std.json.Value
+        share: f64 = 0.5
+        least: i64 = -9223372036854775808
+        id: u64 = 18446744073709551615
+        extra: Option<std.json.Value>
+        odd: Option<Odd>
+    }
+}
+
+/// With a schema by hand, which may look as it likes.
+@derive(std.Eq)
+struct Odd { ok: bool }
+
+impl Schema for Odd {
+    fn schema() -> str { " { } " }
+    fn read(v: std.json.Value) -> Odd fails { BadArguments } { Odd { ok: v.as_bool() ?? false } }
+}
+
+/// What a call with these arguments is, or why it is none.
+priv fn sample(name: str, arguments: str) -> Result<Option<Sample>, BadArguments> fails { std.json.Bad } {
+    let v = std.json.decode<std.json.Value>(arguments)?
+    try Tools.read<Sample>(name, v)
+}
+
+priv fn why_not(arguments: str) -> str fails { std.json.Bad } {
+    match sample("find_all", arguments)? {
+        .Err(e) => e.why.clone()
+        .Ok(_) => "it fits"
+    }
+}
+
+test "an enum describes its tools" {
+    let all = tools_of<Sample>()
+    assert all.len() == 3 && all[0].name == "find_all" && all[1].name == "stop" && all[2].name == "any.thing"
+    assert std.json.encode(all[0]) == "{\"annotations\":{\"openWorldHint\":false,\"readOnlyHint\":true},\"description\":\"Finds things.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"words\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"What to look for: \\\"a\\\" or \\\"b\\\".\"},\"order\":{\"type\":\"string\",\"enum\":[\"newest\",\"best_match\"]},\"within\":{\"type\":\"object\",\"properties\":{\"from\":{\"type\":\"integer\"},\"to\":{\"type\":\"integer\",\"description\":\"The end, which is left out.\"}},\"required\":[\"from\"],\"additionalProperties\":false},\"limit\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255,\"default\":20},\"prefix\":{\"type\":\"string\",\"default\":\"-\"},\"exact\":{\"type\":\"boolean\",\"default\":false}},\"required\":[\"words\"],\"additionalProperties\":false},\"name\":\"find_all\",\"title\":\"Find\"}"
+    assert std.json.encode(all[1].input_schema) == "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}" && all[1].annotations.is_none()
+    assert std.json.encode(all[2].input_schema) == "{\"type\":\"object\",\"properties\":{\"value\":{\"description\":\"Anything.\"},\"share\":{\"type\":\"number\",\"default\":0.5},\"least\":{\"type\":\"integer\",\"default\":-9223372036854775808},\"id\":{\"type\":\"integer\",\"minimum\":0,\"default\":18446744073709551615},\"extra\":{},\"odd\":{}},\"required\":[\"value\"],\"additionalProperties\":false}"
+}
+
+test "arguments become a variant" {
+    let least = Sample.FindAll { words: [], order: .None, within: .None, limit: 20, prefix: "-", exact: false }
+    assert sample("find_all", "{\"words\":[]}")? == .Ok(.Some(least.clone()))
+    assert sample("find_all", "{\"words\":[],\"order\":null}")? == .Ok(.Some(least.clone()))
+    let full = Sample.FindAll { words: ["a"], order: .Some(.BestMatch), within: .Some(Range { from: -1, to: .Some(2) }), limit: 255, prefix: "", exact: true }
+    assert sample("find_all", "{\"limit\":255.0,\"words\":[\"a\"],\"order\":\"best_match\",\"within\":{\"from\":-1,\"to\":2},\"prefix\":\"\",\"exact\":true}")? == .Ok(.Some(move full))
+    assert sample("find_all", "{\"words\":[],\"limit\":null,\"exact\":null}")? == .Ok(.Some(least.clone()))
+    assert sample("stop", "{}")? == .Ok(.Some(.Stop))
+    assert sample("any.thing", "{\"value\":null,\"share\":2}")? is .Ok(.Some(.Raw { value, share, least: low, id, extra, .. }))
+        && value is .Null && share == 2.0 && low == std.i64.MIN && id == std.u64.MAX && extra is .None
+    // `null` is a value where anything is.
+    assert sample("any.thing", "{\"value\":1,\"extra\":null}")? is .Ok(.Some(.Raw { extra, .. })) && extra is .Some(.Null)
+    assert sample("Stop", "{}")? == .Ok(.None) && sample("", "[]")? == .Ok(.None)
+}
+
+test "arguments that do not fit are explained" {
+    assert why_not("{}")? == "`words` is missing"
+    assert why_not("[]")? == "expected an object"
+    assert why_not("{\"words\":null}")? == "`words`: expected a list"
+    assert why_not("{\"words\":\"a\"}")? == "`words`: expected a list"
+    assert why_not("{\"words\":[\"a\",1]}")? == "`words`: item 2: expected a string"
+    assert why_not("{\"words\":[],\"order\":\"BestMatch\"}")? == "`order`: expected one of [\"newest\",\"best_match\"]"
+    assert why_not("{\"words\":[],\"within\":{\"to\":1}}")? == "`within`: `from` is missing"
+    assert why_not("{\"words\":[],\"within\":{\"from\":1,\"till\":1}}")? == "`within`: unknown property `till` (there is from, to)"
+    for n in ["256", "-1", "1.5", "1e99", "\"1\"", "99999999999999999999"] {
+        assert why_not("{\"words\":[],\"limit\":$n}")? == "`limit`: expected an integer from 0 to 255"
+    }
+    for (field, n, what) in [
+        ("id", "-1", "an integer from 0 to 18446744073709551615"), ("least", "9223372036854775808", "an integer from -9223372036854775808 to 9223372036854775807"),
+        // Not 9007199254740992, to which a float rounds it.
+        ("least", "9007199254740993.0", "an integer from -9223372036854775808 to 9223372036854775807"), ("share", "1e999", "a number"),
+    ] {
+        assert sample("any.thing", "{\"value\":1,\"$field\":$n}")? is .Err(e) && e.why == "`$field`: expected $what"
+    }
+    assert typed.member("a", "nonsense", ",\"default\":1") == "\"a\":{\"default\":1}" && typed.member("a", "", "") == "\"a\":{}"
+    assert sample("stop", "{\"now\":true}")? is .Err(e) && e.why == "unknown property `now` (there are none)"
+}
+
+test "a call without a tool is answered at once" {
+    let s = Server.new(Implementation { name: "s", version: "1" }, ServerCapabilities { tools: .Some(ServerCapabilitiesTools {}) })
+    let cases = [("nothing", "{}"), ("stop", "{\"now\":1}"), ("stop", "{}")]
+    let said: Vec<str> = []
+    for (name, arguments) in cases {
+        let params = "{\"name\":\"$name\",\"arguments\":$arguments,\"_meta\":{\"$META_VERSION\":\"$LATEST\",\"$META_CAPABILITIES\":{}}}"
+        let _ = s.receive(jsonrpc.Request { id: jsonrpc.Id.int(1), method: "tools/call", params: .Some(params) }, .None, .None)
+        let .Some(e) = s.next_event() else { fail std.json.Bad { at: 0, field: .None, expected: "a call", found: .Missing } }
+        let .Call { req, call } = e else { fail std.json.Bad { at: 0, field: .None, expected: "a call", found: .Missing } }
+        let .CallTool(p) = call else { fail std.json.Bad { at: 0, field: .None, expected: "a call", found: .Missing } }
+        let got: Option<Sample> = s.read_tool<Sample>(req, p)
+        said.push(if got.is_some() { "read" } else { "" })
+        for o in s.take_outgoing() { said.push(o.text.clone()) }
+    }
+    assert said.len() == 5 && said[1].contains("-32602") && said[1].contains("unknown tool: nothing")
+    assert said[3].contains("\"isError\":true") && said[3].contains("invalid arguments: unknown property `now`") && said[4] == "read"
+}
