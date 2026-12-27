@@ -102,6 +102,8 @@ pub struct Server {
     /// Ends [[serve_http]] or [[serve_stdio]] once all answers are out.
     pub stopping: bool
     priv param_headers: std.Map<str, Vec<ParamHeader>>
+    /// The same for the arguments of events; see [[Events.declare]].
+    priv event_headers: std.Map<str, Vec<ParamHeader>>
     priv active: Vec<Active>
     priv sessions: Vec<Session>
     priv events: Vec<ServerEvent>
@@ -118,7 +120,7 @@ pub struct Server {
 pub fn Server.new(info: Implementation, capabilities: ServerCapabilities) -> Server {
     Server {
         info: info.clone(), capabilities: capabilities.clone(), instructions: .None, discover_ttl_ms: 0, legacy: true, stopping: false,
-        param_headers: std.Map.new<str, Vec<ParamHeader>>(), active: Vec.new(),
+        param_headers: std.Map.new<str, Vec<ParamHeader>>(), event_headers: std.Map.new<str, Vec<ParamHeader>>(), active: Vec.new(),
         sessions: Vec.new(), events: Vec.new(), out: Vec.new(), next_key: 1, next_id: 1, now_ms: 0, timers: Vec.new(), wall_ms: 0,
     }
 }
@@ -283,7 +285,10 @@ pub struct BadArguments { pub why: str }
 
 /// The arguments of a tool call as a type of yours.
 pub fn CallToolRequestParams.read<T: std.Json>(p: CallToolRequestParams) -> T fails { BadArguments } {
-    let raw: str = if p.arguments is .Some(a) { std.json.encode(a) } else { "{}" }
+    read_arguments(if p.arguments is .Some(a) { std.json.encode(a) } else { "{}" })?
+}
+
+priv fn read_arguments<T: std.Json>(raw: str) -> T fails { BadArguments } {
     try { std.json.decode<T>(raw)? } catch { e => fail BadArguments { why: "invalid arguments: $e" } }
 }
 
@@ -535,7 +540,7 @@ priv fn Server.admit_stateless(mut s: Server, i: u64, r: jsonrpc.Request, meta: 
     s.active[i].req.client = params_of<ClientCapabilities>(raw)?
     if json_field(meta, META_CLIENT) is .Some(info) { s.active[i].req.client_info = .Some(params_of<Implementation>(info)?) }
     s.active[i].req.meta = (try { std.json.decode<std.json.Value>(meta)? }).ok()
-    if !ServerCall.eras(r.method).1 && !s.extension_method(r.method) { fail jsonrpc.RpcError.method_not_found_name(r.method) }
+    if !ServerCall.eras(r.method).1 && !extension_method(s, r.method) { fail jsonrpc.RpcError.method_not_found_name(r.method) }
     s.check_capability(r.method)?
     let call = ServerCall.decode(r.method, r.params)?
     if json_field(r.params ?? "{}", "inputResponses") is .Some(answers) {
@@ -570,7 +575,13 @@ priv fn Server.admit_legacy(mut s: Server, i: u64, r: jsonrpc.Request, meta: Opt
             id: key, token: "", version: version.clone(), client: p.capabilities.clone(), client_info: p.client_info.clone(), level: .Debug,
             resources: Vec.new(), principal: s.active[i].req.principal.clone(),
         })
-        s.reply(key, InitializeResult { protocol_version: move version, capabilities: s.capabilities.clone(), server_info: s.info.clone(), instructions: s.instructions.clone() })
+        let capabilities = s.capabilities.clone()
+        if capabilities.extensions is .Some(x) && x.contains(EVENTS_EXTENSION) {
+            let others = x.clone()
+            let _ = others.remove(EVENTS_EXTENSION)
+            capabilities.extensions = if others.len() > 0 { .Some(move others) } else { .None }
+        }
+        s.reply(key, InitializeResult { protocol_version: move version, capabilities: move capabilities, server_info: s.info.clone(), instructions: s.instructions.clone() })
         return
     }
     if r.method == "ping" && s.legacy {
@@ -585,8 +596,10 @@ priv fn Server.admit_legacy(mut s: Server, i: u64, r: jsonrpc.Request, meta: Opt
     s.active[i].req.version = s.sessions[k].version.clone()
     s.active[i].req.client = s.sessions[k].client.clone()
     s.active[i].req.client_info = .Some(s.sessions[k].client_info.clone())
+    // They came with the next revision.
+    if r.method.starts_with("events/") { fail jsonrpc.RpcError.method_not_found_name(r.method) }
     let call = ServerCall.decode(r.method, r.params)?
-    if !ServerCall.eras(r.method).0 && !(call is .Other { .. } && s.extension_method(r.method)) { fail jsonrpc.RpcError.method_not_found_name(r.method) }
+    if !ServerCall.eras(r.method).0 && !(call is .Other { .. } && extension_method(s, r.method)) { fail jsonrpc.RpcError.method_not_found_name(r.method) }
     s.check_capability(r.method)?
     match call {
         .SetLevel(p) => {
@@ -608,8 +621,9 @@ priv fn Server.admit_legacy(mut s: Server, i: u64, r: jsonrpc.Request, meta: Opt
 }
 
 /// Methods outside the protocol reach the handler only when the server declares an extension.
-priv fn Server.extension_method(s: Server, method: str) -> bool {
+priv fn extension_method(s: Server, method: str) -> bool {
     if s.capabilities.extensions is .Some(x) {
+        if method.starts_with("events/") { return x.contains(EVENTS_EXTENSION) && is_events_method(method) }
         if method.starts_with("tasks/") { return x.contains(TASKS_EXTENSION) && (method == "tasks/get" || method == "tasks/update" || method == "tasks/cancel") }
         x.len() > 0 && !(ServerCall.eras(method).0 || ServerCall.eras(method).1)
     } else { false }

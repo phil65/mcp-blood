@@ -635,3 +635,263 @@ test "tasks are told only to their owner" {
     h.route(mut s)
     assert out_of(mut h, a).contains("notifications/tasks") && out_of(mut h, b) == ""
 }
+
+// --- Events -------------------------------------------------------------------------------------
+
+priv const ANY: str = "{\"type\":\"object\"}"
+
+@derive(std.Json)
+struct Build { repo: str, n: u64 }
+
+priv fn build_events(mut s: Server) -> Events fails { std.json.Bad, BadEvent } {
+    let e = Events.new(std.bytes.of_str("seed"))
+    let wanted = "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\",\"x-mcp-header\":\"Repo\"}}}"
+    let none = "{\"type\":\"object\",\"additionalProperties\":false}"
+    e.declare(mut s, [new_event_type("build", "A build has ended.", wanted, ANY)?, new_event_type("door", "It rings.", none, ANY)?, new_event_type("x", "Whatever.", ANY, ANY)?])?
+    s.wall_ms = 1_000_000
+    move e
+}
+
+/// The answer to one request on stdio.
+priv fn told(mut e: Events, mut s: Server, method: str, params: str) -> str {
+    let c = StdioCore.new()
+    c.received("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":{$params$META}}\n", mut s)
+    served(mut e, mut s)
+    said(mut c, mut s)
+}
+
+priv fn served(mut e: Events, mut s: Server) {
+    while s.next_event() is .Some(x) {
+        let .Call { req, call } = x else { continue }
+        if call is .PollEvents(p) && p.name == "build" {
+            let repo: Option<str> = json_text(arguments_of(p.arguments), "repo")
+            e.poll(mut s, req, p, { x => if repo.is_none() || json_text(std.json.encode(x.data), "repo") == repo { .Some(x.clone()) } else { .None } })
+        } else if !e.serve(mut s, req, call) { s.reject(req.key, jsonrpc.RpcError.new(-32000, "not about events")) }
+    }
+}
+
+priv fn polled(mut e: Events, mut s: Server, params: str) -> PollEventsResult fails { std.json.Bad } {
+    std.json.decode<PollEventsResult>(json_field(told(mut e, mut s, "events/poll", params), "result") ?? "{}")?
+}
+
+/// What a result has, by the `n` of each event.
+priv fn numbers(r: PollEventsResult) -> str {
+    let all = [json_field(std.json.encode(x.data), "n") ?? "?" for x in r.events]
+    "${std.text.join(all, " ")}${if r.truncated { " gap" } else { "" }}${if r.has_more { " more" } else { "" }}"
+}
+
+test "events come once, in order and in parts" {
+    let s = test_server()
+    let e = build_events(mut s)?
+    let _ = e.emit(s, "build", Build { repo: "a", n: 0 })?
+    // From now on, whatever else the request says.
+    let r = polled(mut e, mut s, "\"name\":\"build\",\"cursor\":null,\"maxAgeMs\":5,")?
+    assert numbers(r) == "" && polled(mut e, mut s, "\"name\":\"build\",")? == r
+    let start: str = r.cursor ?? ""
+    for n in 1u64..=5 { let _ = e.emit(s, "build", Build { repo: if n % 2 == 0 { "b" } else { "a" }, n })? }
+    let from = "\"name\":\"build\",\"cursor\":\"$start\","
+    let all = polled(mut e, mut s, from)?
+    assert numbers(all) == "1 2 3 4 5" && all.events[0].event_id != all.events[1].event_id && all.events[0].timestamp == "1970-01-01T00:16:40Z"
+    assert numbers(polled(mut e, mut s, "\"name\":\"build\",\"cursor\":\"${all.cursor ?? ""}\",")?) == ""
+    let two = polled(mut e, mut s, "$from\"maxEvents\":2,")?
+    assert numbers(two) == "1 2 more"
+    assert numbers(polled(mut e, mut s, "\"name\":\"build\",\"maxEvents\":3,\"cursor\":\"${two.cursor ?? ""}\",")?) == "3 4 5"
+    // There is more only if it is for this client.
+    let odd = polled(mut e, mut s, "$from\"arguments\":{\"repo\":\"b\"},\"maxEvents\":2,")?
+    assert numbers(odd) == "2 4" && odd.cursor == all.cursor
+    e.page = 4
+    assert numbers(polled(mut e, mut s, "$from\"maxEvents\":9223372036854775807,")?) == "1 2 3 4 more"
+}
+
+test "a gap between events is told" {
+    let s = test_server()
+    let e = build_events(mut s)?
+    e.keep = 3
+    let start: str = polled(mut e, mut s, "\"name\":\"build\",")?.cursor ?? ""
+    let from = "\"name\":\"build\",\"cursor\":\"$start\","
+    for n in 1u64..=3 { let _ = e.emit(s, "build", Build { repo: "a", n })? }
+    assert numbers(polled(mut e, mut s, from)?) == "1 2 3"
+    let _ = e.emit(s, "build", Build { repo: "a", n: 4 })?
+    let late = polled(mut e, mut s, from)?
+    assert numbers(late) == "2 3 4 gap"
+    // Another type has its own.
+    let _ = e.emit(s, "x", Build { repo: "a", n: 9 })?
+    let after = "\"name\":\"build\",\"cursor\":\"${late.cursor ?? ""}\","
+    assert numbers(polled(mut e, mut s, after)?) == ""
+    // Cursors of another run or type, from the future and from nowhere.
+    let run = cut(start, ".")
+    for cursor in ["", "é", "$run", "$run.", "$run.x", "$run.5", "$run.99999999999999999999", "other.4"] {
+        let r = polled(mut e, mut s, "\"name\":\"build\",\"cursor\":\"$cursor\",")?
+        assert numbers(r) == "2 3 4 gap" && r.cursor == late.cursor
+    }
+    assert numbers(polled(mut e, mut s, after.replace("\"build\"", "\"x\""))?) == "9 gap"
+    // As much as fits.
+    e.keep_bytes = 400
+    let _ = e.emit(s, "build", Build { repo: std.text.join(Vec.filled(200, "x"), ""), n: 5 })?
+    assert numbers(polled(mut e, mut s, from)?) == "5 gap"
+    let long: Result<str, BadEvent> = try e.emit(s, "build", Build { repo: std.text.join(Vec.filled(400, "x"), ""), n: 6 })
+    assert long.is_err() && numbers(polled(mut e, mut s, from)?) == "5 gap"
+}
+
+test "old events are left out if the client wants" {
+    let s = test_server()
+    let e = build_events(mut s)?
+    let from = "\"name\":\"build\",\"cursor\":\"${polled(mut e, mut s, "\"name\":\"build\",")?.cursor ?? ""}\","
+    for n in 1u64..=3 { let _ = e.emit(s, "build", Build { repo: if n == 1 { "a" } else { "b" }, n }, .Some("up-$n"), .Some(s.wall_ms - 1000 + n.to_i64() * 100))? }
+    assert numbers(polled(mut e, mut s, "$from\"maxAgeMs\":1000,")?) == "1 2 3"
+    let r = polled(mut e, mut s, "$from\"maxAgeMs\":800,")?
+    assert numbers(r) == "2 3 gap" && r.events[0].event_id == "up-2"
+    // The one that is too old is not for this client.
+    assert numbers(polled(mut e, mut s, "$from\"maxAgeMs\":800,\"arguments\":{\"repo\":\"b\"},")?) == "2 3"
+    let done = polled(mut e, mut s, "$from\"maxAgeMs\":0,")?
+    assert numbers(done) == " gap" && numbers(polled(mut e, mut s, "\"name\":\"build\",\"cursor\":\"${done.cursor ?? ""}\",")?) == ""
+    assert numbers(polled(mut e, mut s, "$from\"maxAgeMs\":9223372036854775807,")?) == "1 2 3"
+}
+
+test "what an event has to be" {
+    let s = test_server()
+    let e = build_events(mut s)?
+    assert (try e.emit(s, "nope", Build { repo: "a", n: 1 })).is_err()
+    let list: Result<str, BadEvent> = try e.emit(s, "x", "text")
+    assert list.is_err()
+    for at in [-1i64, 9_223_372_036_854_775_807] { assert (try e.emit(s, "x", Build { repo: "a", n: 1 }, .None, .Some(at))).is_err() }
+    s.wall_ms = 0
+    assert (try e.emit(s, "x", Build { repo: "a", n: 1 })).is_err() && (try e.emit(s, "x", Build { repo: "a", n: 1 }, .None, .Some(5))).is_ok()
+    let door = new_event_type("door", "", ANY, ANY)?
+    let twice: Result<(), BadEvent> = try e.declare(mut s, [door.clone(), door.clone()])
+    let vague: Result<(), BadEvent> = try e.declare(mut s, [new_event_type("a", "", "{}", ANY)?])
+    let odd: Result<(), BadEvent> = try e.declare(mut s, [new_event_type("a", "", "{\"type\":\"object\",\"x-mcp-header\":\"X\"}", ANY)?])
+    assert twice.is_err() && vague.is_err() && odd.is_err()
+    // Those that stay keep what they had, and one that comes back starts anew.
+    let first: str = polled(mut e, mut s, "\"name\":\"door\",")?.cursor ?? ""
+    s.wall_ms = 1
+    let _ = e.emit(s, "door", Build { repo: "a", n: 7 })?
+    e.declare(mut s, [door.clone()])?
+    assert numbers(polled(mut e, mut s, "\"name\":\"door\",\"cursor\":\"$first\",")?) == "7"
+    e.declare(mut s, [])?
+    e.declare(mut s, [door])?
+    assert numbers(polled(mut e, mut s, "\"name\":\"door\",\"cursor\":\"$first\",")?) == " gap"
+}
+
+test "types of events come in pages" {
+    let s = test_server()
+    let e = build_events(mut s)?
+    let whole = told(mut e, mut s, "events/list", "")
+    assert whole.contains("\"delivery\":[\"poll\"]") && whole.contains("\"resultType\":\"complete\"") && !whole.contains("nextCursor") && !whole.contains("ttlMs")
+    e.page = 2
+    let first = told(mut e, mut s, "events/list", "")
+    assert first.contains("\"build\"") && first.contains("\"door\"") && !first.contains("\"x\"")
+    let cursor = json_text(json_field(first, "result") ?? "{}", "nextCursor") ?? ""
+    let second = told(mut e, mut s, "events/list", "\"cursor\":\"$cursor\",")
+    assert second.contains("\"name\":\"x\"") && !second.contains("nextCursor")
+    assert told(mut e, mut s, "events/list", "\"cursor\":\"nope\",").contains("-32602")
+}
+
+test "requests about events that fail" {
+    let s = test_server()
+    let e = build_events(mut s)?
+    for (method, params, code) in [
+        ("events/poll", "\"name\":\"nope\",", "{\"kind\":\"event\"}"), ("events/poll", "", "-32602"), ("events/poll", "\"name\":\"x\",\"arguments\":[],", "-32602"),
+        ("events/poll", "\"name\":\"x\",\"maxEvents\":0,", "-32602"), ("events/poll", "\"name\":\"x\",\"maxAgeMs\":-1,", "-32602"),
+        ("events/poll", "\"name\":\"x\",\"cursor\":7,", "-32602"), ("events/poll", "\"name\":\"door\",\"arguments\":{\"a\":1},", "-32602"),
+        ("events/stream", "\"name\":\"x\",", "{\"feature\":\"deliveryMode\",\"value\":\"push\"}"), ("events/stream", "\"name\":\"nope\",", "-32023"),
+        ("events/stream", "", "-32602"), ("events/subscribe", "\"name\":\"x\",", "-32024"), ("events/unsubscribe", "\"name\":\"x\",", "-32024"),
+        ("events/other", "", "-32601"), ("tools/call", "\"name\":\"x\",", "-32000"),
+    ] { assert told(mut e, mut s, method, params).contains(code) }
+    assert told(mut e, mut s, "events/poll", "\"name\":\"x\",\"arguments\":null,").contains("\"cursor\"")
+    // With a login, webhooks are what is missing.
+    let h = HttpCore.new(HttpConfig {}, "seed")
+    let a = h.connected()
+    for (method, code) in [("events/subscribe", "-32026"), ("events/unsubscribe", "{\"kind\":\"subscription\"}")] {
+        let _ = over(mut h, mut s, a, versioned(1, method, "\"name\":\"x\","), .Some("bob"))
+        served(mut e, mut s)
+        h.route(mut s)
+        assert out_of(mut h, a).contains(code)
+    }
+    // Nobody looks at its arguments.
+    e.declare(mut s, [new_event_type("b", "", "{\"type\":\"object\",\"properties\":{\"a\":{}}}", ANY)?])?
+    assert told(mut e, mut s, "events/poll", "\"name\":\"b\",").contains("-32603")
+}
+
+test "events are for those who have them" {
+    let methods = ["events/list", "events/poll", "events/stream", "events/subscribe", "events/unsubscribe"]
+    let other: Option<std.Map<str, std.json.Value>> = .Some(std.json.decode<std.Map<str, std.json.Value>>("{\"com.example/other\":{}}")?)
+    let none: Option<std.Map<str, std.json.Value>> = .None
+    for extensions in [none, other.clone()] {
+        let s = test_server()
+        s.capabilities.extensions = extensions.clone()
+        let h = HttpCore.new(HttpConfig {}, "seed")
+        let a = h.connected()
+        for method in methods {
+            let r = over(mut h, mut s, a, versioned(1, method, "\"name\":\"x\",").replace("Mcp-Name: x\r\n", ""), .None)
+            assert r.starts_with("HTTP/1.1 404") && r.contains("-32601") && s.next_event().is_none()
+        }
+    }
+    // Nor are they there before 2026-07-28.
+    let s = test_server()
+    s.capabilities.extensions = other.clone()
+    let _ = build_events(mut s)?
+    let c = StdioCore.new()
+    c.received(HELLO, mut s)
+    let hello = said(mut c, mut s)
+    assert hello.contains("com.example/other") && !hello.contains(EVENTS_EXTENSION)
+    for method in methods {
+        c.received("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"$method\",\"params\":{}}\n", mut s)
+        assert said(mut c, mut s).contains("-32601") && s.next_event().is_none()
+    }
+    c.received("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"server/discover\",\"params\":{$META}}\n", mut s)
+    assert said(mut c, mut s).contains("\"$EVENTS_EXTENSION\":{}")
+}
+
+test "headers repeat the event and its arguments" {
+    let s = test_server()
+    let _ = build_events(mut s)?
+    let h = HttpCore.new(HttpConfig {}, "seed")
+    for method in ["events/poll", "events/stream", "events/subscribe", "events/unsubscribe"] {
+        let a = h.connected()
+        let good = versioned(1, method, "\"name\":\"build\",\"arguments\":{\"repo\":\"é\"},").replace("Mcp-Name: x", "Mcp-Name: build\r\nMcp-Param-Repo: ${header_text("é")}")
+        for bad in [good.replace("Mcp-Name: build\r\n", ""), good.replace("Name: build", "Name: x"), good.replace("Mcp-Param-Repo", "X-Repo"), good.replace(header_text("é"), "e")] {
+            let r = over(mut h, mut s, a, bad, .None)
+            assert r.starts_with("HTTP/1.1 400") && r.contains("-32020") && s.next_event().is_none()
+        }
+        assert over(mut h, mut s, a, good, .None) == "" && s.next_event().is_some()
+    }
+    // A tool of the same name has nothing to do with it.
+    let a = h.connected()
+    assert over(mut h, mut s, a, versioned(1, "tools/call", "\"name\":\"build\",\"arguments\":{\"repo\":\"a\"},").replace("Name: x", "Name: build"), .None) == ""
+    assert name_header("events/poll", "{\"name\":\"a\"}") is .Some(n) && n == "a" && name_header("events/list", "{\"name\":\"a\"}").is_none()
+}
+
+test "a client leaves out events with headers that cannot be" {
+    let events = std.json.decode<std.Map<str, std.json.Value>>("{\"$EVENTS_EXTENSION\":{}}")?
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let c = Client.http("http://localhost/", hasty())
+        let kind = "{\"name\":\"NAME\",\"description\":\"\",\"delivery\":[\"push\",\"poll\"],\"inputSchema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"KIND\",\"x-mcp-header\":\"A\"}}},\"payloadSchema\":{}}"
+        let list = "{\"events\":[${kind.replace("NAME", "good").replace("KIND", "string")},${kind.replace("NAME", "bad").replace("KIND", "number")}]}"
+        c.version = LATEST.clone()
+        let kept = learn_events(mut c, list)
+        assert kept.contains("\"good\"") && !kept.contains("\"bad\"") && c.event_params.contains("good") && !c.params.contains("good")
+        // Whoever does not say so has no events, and nobody asks.
+        assert !c.has_events()
+        c.capabilities.extensions = .Some(events.clone())
+        assert c.has_events()
+        c.version = "2025-11-25"
+        assert !c.has_events()
+        Client.close(move c)
+    }
+}
+
+test "a server cannot hurry a client, nor hold it up for long" {
+    let r = PollEventsResult { events: [], cursor: .None, truncated: false, has_more: false, next_poll_ms: 30_000 }
+    assert r.pause_ms() == 30_000
+    for (says, waits) in [(0i64, 1_000i64), (-9_223_372_036_854_775_807, 1_000), (9_223_372_036_854_775_807, PAUSE_MAX)] {
+        r.next_poll_ms = says
+        assert r.pause_ms() == waits
+    }
+    r.has_more = true
+    assert r.pause_ms(50) == PAUSE_MAX
+    r.events.push(EventOccurrence { event_id: "", name: "", timestamp: "", data: std.json.object().finish() })
+    assert r.pause_ms() == 0
+    // The cursor may be left out.
+    assert std.json.decode<PollEventsResult>("{\"events\":[],\"truncated\":false,\"hasMore\":false,\"nextPollMs\":0}")?.cursor.is_none()
+}

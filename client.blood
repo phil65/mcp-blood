@@ -166,12 +166,15 @@ pub struct Client {
     priv shares: u64
     /// By tool, the parameters that go into headers.
     priv params: std.Map<str, Vec<ParamHeader>>
+    /// The same by type of events.
+    priv event_params: std.Map<str, Vec<ParamHeader>>
 }
 
 priv fn new_client(config: ClientConfig, link: Link, move child: Option<std.sys.IoChild>, url: str) -> Client {
     Client {
         config: config.clone(), version: "", server: .None, capabilities: ServerCapabilities {}, instructions: .None, oauth: .None, cancel: .None,
         link, child: move child, input: Lines.new(), output: std.bytes.Bytes.new(), standing: .None, sse: SseReader.new(), stand_at: 0, unreached: 0, stood: 0, quiet: false, heard: 0, listening: .Off, early: .None, url: url.clone(), endpoint: "", session: .None, prefix: "", next: 1, shares: 0, params: std.Map.new<str, Vec<ParamHeader>>(),
+        event_params: std.Map.new<str, Vec<ParamHeader>>(),
     }
 }
 
@@ -209,6 +212,7 @@ pub struct SharedSession {
     priv session: Option<str>
     priv prefix: str
     priv params: std.Map<str, Vec<ParamHeader>>
+    priv event_params: std.Map<str, Vec<ParamHeader>>
 }
 
 /// For calls at the same time: hand this to another task and call [[Client.join]] there, once. Only
@@ -218,7 +222,7 @@ pub fn Client.share(mut c: Client) -> SharedSession {
     c.shares += 1
     SharedSession {
         config: c.config.clone(), version: c.version.clone(), server: c.server.clone(), capabilities: c.capabilities.clone(), instructions: c.instructions.clone(),
-        oauth: c.oauth.clone(), url: c.url.clone(), session: c.session.clone(), prefix: "${c.prefix}${c.shares}-", params: c.params.clone(),
+        oauth: c.oauth.clone(), url: c.url.clone(), session: c.session.clone(), prefix: "${c.prefix}${c.shares}-", params: c.params.clone(), event_params: c.event_params.clone(),
     }
 }
 
@@ -233,6 +237,7 @@ pub fn Client.join(s: SharedSession) -> Client {
     c.session = s.session.clone()
     c.prefix = s.prefix.clone()
     c.params = s.params.clone()
+    c.event_params = s.event_params.clone()
     move c
 }
 
@@ -385,10 +390,10 @@ pub fn Client.call_raw<S>(mut c: Client, method: str, params: str, mut state: S,
         let result: str = match move sent {
             .Ok(r) => r.clone()
             .Err(e) => {
-                // The tool may want other headers than when it was listed.
-                if e is .Refused(r) && r.code == HEADER_MISMATCH && method == "tools/call" && !listed {
+                // The tool, or type of events, may want other headers than when it was listed.
+                if e is .Refused(r) && r.code == HEADER_MISMATCH && (method == "tools/call" || names_event(method)) && !listed {
                     listed = true
-                    c.list_all_tools(mut state, on)?
+                    if method == "tools/call" { let _ = c.list_all_tools(mut state, on)? } else { let _ = c.list_all_events(mut state, on)? }
                     continue
                 }
                 // The session is over: start a new one.
@@ -403,7 +408,7 @@ pub fn Client.call_raw<S>(mut c: Client, method: str, params: str, mut state: S,
         let kind = json_text(result, "resultType") ?? "complete"
         if kind != "input_required" {
             if c.version == LATEST && !c.knows(kind) { fail CallError.Malformed("the result of $method has the unknown type `$kind`") }
-            return if method == "tools/list" { c.learn_tools(result) } else { move result }
+            return if method == "tools/list" { c.learn_tools(result) } else if method == "events/list" { learn_events(mut c, result) } else { move result }
         }
         rounds += 1
         if rounds > 100 { fail CallError.Malformed("the server keeps asking for input") }
@@ -431,7 +436,7 @@ pub fn Client.call_raw<S>(mut c: Client, method: str, params: str, mut state: S,
 priv fn Client.knows(c: Client, kind: str) -> bool {
     if kind == "complete" { return true }
     let .Some(all) = c.config.capabilities.extensions else { return false }
-    for name in all.keys_view() { if name != TASKS_EXTENSION || kind == "task" { return true } }
+    for name in all.keys_view() { if name != EVENTS_EXTENSION && (name != TASKS_EXTENSION || kind == "task") { return true } }
     false
 }
 
@@ -550,6 +555,55 @@ priv fn Client.learn_tools(mut c: Client, result: str) -> str {
     if kept { return result.clone() }
     let out = list.clone()
     out.tools = move good
+    std.json.encode(out)
+}
+
+/// Whether the server has events to poll (extension [[EVENTS_EXTENSION]]).
+pub fn Client.has_events(c: Client) -> bool { c.version == LATEST && c.capabilities.extensions is .Some(x) && x.contains(EVENTS_EXTENSION) }
+
+/// All types of events, from every page. A server without the extension is not asked: that fails as if it had said that
+/// there is no such method.
+pub fn Client.list_all_events<S>(mut c: Client, mut state: S, on: (mut S, move ClientEvent) -> Reply) -> Vec<EventType>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Tls, http.HostLookup } fails { CallError } {
+    if !c.has_events() { fail CallError.Refused(jsonrpc.RpcError.method_not_found_name("events/list")) }
+    let all: Vec<EventType> = Vec.new()
+    let cursor: Option<str> = .None
+    for _ in 0..1000 {
+        let page = c.call(request_list_events(PaginatedRequestParams { cursor: cursor.clone() }), mut state, on)?
+        for t in page.events { all.push(t.clone()) }
+        if page.next_cursor.is_none() || page.next_cursor == cursor { break }
+        cursor = page.next_cursor.clone()
+    }
+    move all
+}
+
+/// Asks once for the events of a type since `cursor`, and without one for a cursor to start from. Go on with the cursor
+/// of the result after [[PollEventsResult.pause_ms]]. If it is `truncated`, events are missing; an event may also come
+/// twice, with the same `event_id`. Events are data from outside, like the result of a tool.
+///
+/// Like [[Client.list_all_events]], this does not ask a server without the extension.
+pub fn Client.poll_events<S>(mut c: Client, params: PollEventsRequestParams, mut state: S, on: (mut S, move ClientEvent) -> Reply) -> PollEventsResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Tls, http.HostLookup } fails { CallError } {
+    if !c.has_events() { fail CallError.Refused(jsonrpc.RpcError.method_not_found_name("events/poll")) }
+    c.call(request_poll_events(params), mut state, on)?
+}
+
+/// [[Client.learn_tools]] for types of events.
+priv fn learn_events(mut c: Client, result: str) -> str {
+    if c.version != LATEST || c.link is .Stdio { return result.clone() }
+    let r: Option<ListEventsResult> = (try std.json.decode<ListEventsResult>(result)).ok()
+    let .Some(list) = r else { return result.clone() }
+    let good: Vec<EventType> = Vec.new()
+    for t in list.events {
+        let headers: Result<Vec<ParamHeader>, BadHeader> = try schema_headers(t.name, std.json.encode(t.input_schema))
+        if move headers is .Ok(h) {
+            c.event_params.insert(t.name.clone(), h.clone())
+            good.push(t.clone())
+        }
+    }
+    if good.len() == list.events.len() { return result.clone() }
+    let out = list.clone()
+    out.events = move good
     std.json.encode(out)
 }
 
@@ -1021,9 +1075,10 @@ priv fn Client.send_http<S>(mut c: Client, id: jsonrpc.Id, method: str, params: 
     if c.version == LATEST {
         extra.push(("Mcp-Method", method.clone()))
         if name_header(method, params) is .Some(name) { extra.push(("Mcp-Name", header_text(name))) }
-        if method == "tools/call" {
+        if method == "tools/call" || names_event(method) {
             let arguments = json_field(params, "arguments") ?? "{}"
-            if c.params.get_view(json_text(params, "name") ?? "") is .Some(wanted) {
+            let name = json_text(params, "name") ?? ""
+            if (if names_event(method) { c.event_params.get_view(name) } else { c.params.get_view(name) }) is .Some(wanted) {
                 for i in 0..wanted.len() {
                     let h = wanted[i]
                     if param_text(arguments, h.path) is .Some(v) { extra.push(("Mcp-Param-${h.name}", header_text(v))) }

@@ -22,12 +22,14 @@ const SAFE_INTEGER: f64 = 9_007_199_254_740_991.0
 /// The parameters of a tool that belong into headers. Clients have to leave out a tool for which
 /// this fails.
 pub fn param_headers(tool: Tool) -> Vec<ParamHeader> fails { BadHeader } {
+    schema_headers(tool.name, std.json.encode(tool.input_schema))?
+}
+
+/// The same for the input schema of `name`, a tool or a type of events.
+priv fn schema_headers(name: str, schema: str) -> Vec<ParamHeader> fails { BadHeader } {
     let out: Vec<ParamHeader> = Vec.new()
-    let raw = std.json.encode(tool)
-    if json_field(raw, "inputSchema") is .Some(schema) {
-        let path: Vec<str> = Vec.new()
-        collect(tool.name, schema, true, mut path, mut out)?
-    }
+    let path: Vec<str> = Vec.new()
+    collect(name, schema, true, mut path, mut out)?
     move out
 }
 
@@ -120,6 +122,7 @@ pub fn header_value(text: str) -> Option<str> {
 priv fn name_key(method: str) -> Option<str> {
     match method {
         "tools/call" | "prompts/get" => .Some("name"),
+        "events/poll" | "events/stream" | "events/subscribe" | "events/unsubscribe" => .Some("name"),
         "resources/read" => .Some("uri"),
         "tasks/get" | "tasks/update" | "tasks/cancel" => .Some("taskId"),
         _ => .None,
@@ -162,7 +165,9 @@ priv fn same_value(header: str, body: str) -> bool {
 /// Checks the headers of a request that carries its own protocol version.
 priv fn check_headers(s: Server, h: HttpRequest, r: jsonrpc.Request) fails { jsonrpc.RpcError } {
     let params: str = r.params ?? "{}"
-    let named = name_key(r.method)
+    // Without the extension, these are methods like any other that is not there.
+    let events = names_event(r.method) && extension_method(s, r.method)
+    let named: Option<str> = if names_event(r.method) && !events { .None } else { name_key(r.method) }
     let parts = single(params, ["_meta", named.clone() ?? "name", "arguments"])?
     let raw: Option<str> = if parts[0] is .Some(meta) { single(meta, [META_VERSION])?[0].clone() } else { .None }
     let version = string_of(raw)
@@ -173,8 +178,8 @@ priv fn check_headers(s: Server, h: HttpRequest, r: jsonrpc.Request) fails { jso
     same_header(h, "Mcp-Method", .Some(r.method.clone()), false)?
     let name: Option<str> = if named.is_some() { string_of(parts[1]) } else { .None }
     if name is .Some(n) { same_header(h, "Mcp-Name", .Some(n.clone()), false)? }
-    if r.method == "tools/call" {
-        let wanted = s.param_headers.get_cloned(name ?? "") ?? []
+    if r.method == "tools/call" || events {
+        let wanted: Vec<ParamHeader> = (if events { s.event_headers.get_cloned(name ?? "") } else { s.param_headers.get_cloned(name ?? "") }) ?? []
         let first: Vec<str> = Vec.new()
         for p in wanted { first.push(p.path[0].clone()) }
         let arguments: str = parts[2].clone() ?? "{}"
