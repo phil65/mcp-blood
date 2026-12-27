@@ -32,6 +32,16 @@ code = ["tasks.blood", "client.blood"]
 playbook = "AGENTS.md#specs"
 
 [[watch]]
+name = "MCP events extension"
+type = "github-commits"
+repo = "modelcontextprotocol/ext-events"
+branch = "main"
+paths = ["specification", "schema"]
+pin = "537c03d0815f422ce2b347651185164d53abbd32"
+code = ["events.blood", "client.blood", "headers.blood", "schema/events.json"]
+playbook = "AGENTS.md#specs"
+
+[[watch]]
 name = "MCP authorization extensions"
 type = "github-commits"
 repo = "modelcontextprotocol/ext-auth"

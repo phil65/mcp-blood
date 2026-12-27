@@ -10,7 +10,8 @@ MCP servers and clients in Blood. `blood guide` prints the language guide.
 | `http_server.blood`, `headers.blood` | the HTTP side of it, still without I/O; `Mcp-*` headers |
 | `stdio.blood`, `http_loop.blood` | the two loops that do the server's I/O |
 | `tasks.blood` | the server side of the tasks extension |
-| `client.blood` | the client: versions, calls, tasks, both transports, the old HTTP+SSE one |
+| `events.blood` | the server side of the events extension, polling only |
+| `client.blood` | the client: versions, calls, tasks, events, both transports, the old HTTP+SSE one |
 | `pipe.blood`, `sse.blood` | HTTP exchanges that can be watched together; event streams |
 | `oauth.blood` | logging in: everything of the authorization spec's client side |
 | `mcp_tests.blood` | unit tests |
@@ -39,6 +40,9 @@ MCP servers and clients in Blood. `blood guide` prints the language guide.
 Put the revision's `schema.json` into `schema/`, name it in `tools/generate.py` and run that. It stops at shapes its
 codecs would get wrong. `LATEST` and `legacy_versions` are in `rpc.blood`.
 
+`schema/events.json` is `schema/beta/schema.json` of the events extension; `events_extension` in `tools/generate.py`
+names the types it takes from there.
+
 ## Specs
 
 | Spec | URL | Targets | Code | Update check |
@@ -46,4 +50,5 @@ codecs would get wrong. `LATEST` and `legacy_versions` are in `rpc.blood`.
 | MCP | https://modelcontextprotocol.io/specification/2026-07-28 | 2026-07-28, and 2025-11-25 back to 2024-11-05 | all | releases of `modelcontextprotocol/modelcontextprotocol` |
 | MCP conformance suite | https://github.com/modelcontextprotocol/conformance | v0.2.0 | `tools/conformance.py` | releases |
 | Tasks extension | https://github.com/modelcontextprotocol/ext-tasks | `09781e8` (2026-12-07) | `tasks.blood`, `client.blood` | commits on `specification/` |
+| Events extension (beta), polling only | https://github.com/modelcontextprotocol/ext-events/blob/main/specification/beta/events/events.mdx | `537c03d08` (2026-12-11) | `events.blood`, `client.blood`, `headers.blood`, `schema/events.json` | commits on `specification/` and `schema/` |
 | Authorization extensions | https://github.com/modelcontextprotocol/ext-auth | `7b5b697` (2026-12-07) | `oauth.blood` | commits on `specification/` |

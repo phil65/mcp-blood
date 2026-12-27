@@ -53,6 +53,7 @@ fn on(mut state: State, move event: mcp.ServerEvent, mut server: mcp.Server) {
 - `server.ask` asks the user or the model for input during a call, in the way the client's revision has for it.
 - `server.progress`, `server.log`, `server.wake_after` and `server.tools_changed` do what they say.
 - `mcp.Tasks` keeps track of work that outlasts its call (the tasks extension).
+- `mcp.Events` tells clients what has happened (the [events extension](#events)).
 - `mcp.serve_http_with` takes a gate that sees each HTTP request first, to check tokens and to serve other pages.
 
 Everything runs on one thread, so a handler must not block: do slow work elsewhere and look at it in `Wake` or `Timer`.
@@ -89,12 +90,49 @@ credentials (secret or signed JWT), workload identity and enterprise-managed aut
 > **HTTPS uses Blood's own TLS** (`http.tls.Live`), whose authors call it "EARLY PRE-ALPHA and UNAUDITED. Do not use
 > in production." Do not send secrets you care about through it.
 
+## Events
+
+With the [events extension](https://github.com/modelcontextprotocol/ext-events) (beta), clients ask a server what has
+happened since they last did. The server keeps the latest events in memory:
+
+```blood
+let events = mcp.Events.new(std.sys.Random.bytes(32)?)
+events.declare(mut server, [mcp.new_event_type("build.finished", "A build has ended.", FILTER_SCHEMA, BUILD_SCHEMA)?])?
+
+// Whenever it happens:
+let id = state.events.emit(server, "build.finished", Build { repo: "blood", ok: true })?
+
+// In the handler; `poll` is for types that take arguments, `serve` for all the rest:
+if call is .PollEvents(p) && p.name == "build.finished" {
+    let filter: Filter = p.read()?
+    state.events.poll(mut server, req, p, { e => if filter.fits(e.data) { .Some(e.clone()) } else { .None } })
+} else if !state.events.serve(mut server, req, call) { … }
+```
+
+Every client can read every event. To keep some from a client, look at `req.principal` first: answer with
+`mcp.forbidden(why)`, or leave them out in `poll`.
+
+A client starts without a cursor and goes on with the one it got:
+
+```blood
+let ask = mcp.PollEventsRequestParams { name: "build.finished" }
+loop {
+    let news = client.poll_events(ask, mut state, on)?
+    for e in news.events { … }  // `news.truncated` says that some are missing
+    ask.cursor = news.cursor.clone()
+    std.sys.Clock.sleep(std.time.millis(news.pause_ms()))
+}
+```
+
+Events come from outside: treat them like the result of a tool. Clients before 2026-07-28 do not have this extension.
+
 ## Not there
 
 - The server is no authorization server, and it does not check tokens by itself: that is what the gate is for.
 - The server speaks plain HTTP; put a proxy before it for HTTPS.
 - The client opens a connection per HTTP request.
-- Of the extensions, tasks and authorization are built in. Others, such as apps, pass through `_meta` and
+- Events can only be polled: there are no streams, no webhooks and no news about changed types of events.
+- Of the extensions, tasks, events and authorization are built in. Others, such as apps, pass through `_meta` and
   `capabilities.extensions`; `call_raw` calls their methods.
 
 ## License
