@@ -4983,6 +4983,364 @@ impl std.Json for DetailedTask {
     fn absent() -> DetailedTask fails { std.json.Bad } { fail mcp.wire.missing("DetailedTask") }
 }
 
+/// A way an event type can be delivered.
+@derive(std.Eq, std.Show, Copy)
+pub enum EventDeliveryMode {
+    Poll
+    Push
+    Webhook
+}
+
+pub fn EventDeliveryMode.as_str(x: EventDeliveryMode) -> str {
+    match x {
+        .Poll => "poll"
+        .Push => "push"
+        .Webhook => "webhook"
+    }
+}
+
+impl std.Json for EventDeliveryMode {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, EventDeliveryMode.as_str(x))
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> EventDeliveryMode fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> EventDeliveryMode fails { std.json.Bad } {
+        let from = at
+        let s: str = std.Json.from_json_at(bytes, mut at, 0)?
+        match s {
+            "poll" => .Poll,
+            "push" => .Push,
+            "webhook" => .Webhook,
+            _ => fail std.json.Bad { at: from, field: .None, expected: "one of poll, push, webhook", found: .Str },
+        }
+    }
+    fn absent() -> EventDeliveryMode fails { std.json.Bad } { fail mcp.wire.missing("EventDeliveryMode") }
+}
+
+/// An event type a server offers, as returned by `events/list`.
+@derive(std.Eq)
+pub struct EventType {
+    /// Event type name.
+    pub name: str
+    /// Human-readable name for display. Clients SHOULD display `name` when it is absent.
+    pub title: Option<str> = .None
+    /// What the event is and when it fires.
+    pub description: str
+    /// The delivery modes the event type supports: any non-empty subset.
+    pub delivery: Vec<EventDeliveryMode>
+    /// JSON Schema for valid subscription arguments. A property MAY carry an `x-mcp-header` annotation, as on tools.
+    pub input_schema: std.json.Value
+    /// JSON Schema for `data` in delivered events.
+    pub payload_schema: std.json.Value
+    /// Represents the contents of a `_meta` field, which clients and servers use to attach additional metadata to their interactions.
+    pub meta: Option<std.json.Value> = .None
+}
+
+/// Writes the fields without the braces.
+pub fn EventType.put_fields(x: EventType, mut out: [u8], mut at: u64, mut first: bool) {
+    mcp.wire.field(mut out, mut at, mut first, "name", x.name)
+    mcp.wire.field_opt(mut out, mut at, mut first, "title", x.title)
+    mcp.wire.field(mut out, mut at, mut first, "description", x.description)
+    mcp.wire.field(mut out, mut at, mut first, "delivery", x.delivery)
+    mcp.wire.field(mut out, mut at, mut first, "inputSchema", x.input_schema)
+    mcp.wire.field(mut out, mut at, mut first, "payloadSchema", x.payload_schema)
+    mcp.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for EventType {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        EventType.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> EventType fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> EventType fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_name: Option<str> = .None
+        let f_title: Option<str> = .None
+        let f_description: Option<str> = .None
+        let f_delivery: Option<Vec<EventDeliveryMode>> = .None
+        let f_input_schema: Option<std.json.Value> = .None
+        let f_payload_schema: Option<std.json.Value> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "name") { f_name = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "title") { f_title = p.decode<Option<str>>()? }
+            else if std.json.key_eq(k, "description") { f_description = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "delivery") { f_delivery = .Some(p.decode<Vec<EventDeliveryMode>>()?) }
+            else if std.json.key_eq(k, "inputSchema") { f_input_schema = .Some(p.decode<std.json.Value>()?) }
+            else if std.json.key_eq(k, "payloadSchema") { f_payload_schema = .Some(p.decode<std.json.Value>()?) }
+            else if std.json.key_eq(k, "_meta") { f_meta = p.decode<Option<std.json.Value>>()? }
+            else { p.skip_value()? }
+        }
+        let .Some(v_name) = move f_name else { fail mcp.wire.missing("name") }
+        let .Some(v_description) = move f_description else { fail mcp.wire.missing("description") }
+        let .Some(v_delivery) = move f_delivery else { fail mcp.wire.missing("delivery") }
+        let .Some(v_input_schema) = move f_input_schema else { fail mcp.wire.missing("inputSchema") }
+        let .Some(v_payload_schema) = move f_payload_schema else { fail mcp.wire.missing("payloadSchema") }
+        at = end
+        EventType { name: move v_name, title: move f_title, description: move v_description, delivery: move v_delivery, input_schema: move v_input_schema, payload_schema: move v_payload_schema, meta: move f_meta }
+    }
+    fn absent() -> EventType fails { std.json.Bad } { fail mcp.wire.missing("EventType") }
+}
+
+/// One occurrence of an event.
+@derive(std.Eq)
+pub struct EventOccurrence {
+    /// Stable identifier of the upstream event, for deduplication within a subscription.
+    pub event_id: str
+    /// Event type name.
+    pub name: str
+    /// When the event occurred.
+    pub timestamp: str
+    /// Payload that conforms to the event type's `payloadSchema`.
+    pub data: std.json.Value
+    /// Subscription position after this event. Push and webhook only; poll carries the cursor at the response level.
+    pub cursor: Option<str> = .None
+    /// Reserved for protocol and extension metadata. Not governed by `payloadSchema`.
+    pub meta: Option<std.json.Value> = .None
+}
+
+/// Writes the fields without the braces.
+pub fn EventOccurrence.put_fields(x: EventOccurrence, mut out: [u8], mut at: u64, mut first: bool) {
+    mcp.wire.field(mut out, mut at, mut first, "eventId", x.event_id)
+    mcp.wire.field(mut out, mut at, mut first, "name", x.name)
+    mcp.wire.field(mut out, mut at, mut first, "timestamp", x.timestamp)
+    mcp.wire.field(mut out, mut at, mut first, "data", x.data)
+    mcp.wire.field_opt(mut out, mut at, mut first, "cursor", x.cursor)
+    mcp.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for EventOccurrence {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        EventOccurrence.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> EventOccurrence fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> EventOccurrence fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_event_id: Option<str> = .None
+        let f_name: Option<str> = .None
+        let f_timestamp: Option<str> = .None
+        let f_data: Option<std.json.Value> = .None
+        let f_cursor: Option<str> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "eventId") { f_event_id = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "name") { f_name = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "timestamp") { f_timestamp = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "data") { f_data = .Some(p.decode<std.json.Value>()?) }
+            else if std.json.key_eq(k, "cursor") { f_cursor = p.decode<Option<str>>()? }
+            else if std.json.key_eq(k, "_meta") { f_meta = p.decode<Option<std.json.Value>>()? }
+            else { p.skip_value()? }
+        }
+        let .Some(v_event_id) = move f_event_id else { fail mcp.wire.missing("eventId") }
+        let .Some(v_name) = move f_name else { fail mcp.wire.missing("name") }
+        let .Some(v_timestamp) = move f_timestamp else { fail mcp.wire.missing("timestamp") }
+        let .Some(v_data) = move f_data else { fail mcp.wire.missing("data") }
+        at = end
+        EventOccurrence { event_id: move v_event_id, name: move v_name, timestamp: move v_timestamp, data: move v_data, cursor: move f_cursor, meta: move f_meta }
+    }
+    fn absent() -> EventOccurrence fails { std.json.Bad } { fail mcp.wire.missing("EventOccurrence") }
+}
+
+@derive(std.Eq)
+pub struct ListEventsResult {
+    pub events: Vec<EventType>
+    /// An opaque token representing the pagination position after the last returned result. If present, there may be more results available.
+    pub next_cursor: Option<str> = .None
+    /// Extends MetaObject with additional result-specific fields. All key naming rules from `MetaObject` apply.
+    pub meta: Option<std.json.Value> = .None
+    /// Indicates the type of the result, which allows the client to determine how to parse the result object.
+    pub result_type: Option<str> = .None
+}
+
+/// Writes the fields without the braces.
+pub fn ListEventsResult.put_fields(x: ListEventsResult, mut out: [u8], mut at: u64, mut first: bool) {
+    mcp.wire.field(mut out, mut at, mut first, "events", x.events)
+    mcp.wire.field_opt(mut out, mut at, mut first, "nextCursor", x.next_cursor)
+    mcp.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+    mcp.wire.field_opt(mut out, mut at, mut first, "resultType", x.result_type)
+}
+
+impl std.Json for ListEventsResult {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        ListEventsResult.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ListEventsResult fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ListEventsResult fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_events: Option<Vec<EventType>> = .None
+        let f_next_cursor: Option<str> = .None
+        let f_meta: Option<std.json.Value> = .None
+        let f_result_type: Option<str> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "events") { f_events = .Some(p.decode<Vec<EventType>>()?) }
+            else if std.json.key_eq(k, "nextCursor") { f_next_cursor = p.decode<Option<str>>()? }
+            else if std.json.key_eq(k, "_meta") { f_meta = p.decode<Option<std.json.Value>>()? }
+            else if std.json.key_eq(k, "resultType") { f_result_type = p.decode<Option<str>>()? }
+            else { p.skip_value()? }
+        }
+        let .Some(v_events) = move f_events else { fail mcp.wire.missing("events") }
+        at = end
+        ListEventsResult { events: move v_events, next_cursor: move f_next_cursor, meta: move f_meta, result_type: move f_result_type }
+    }
+    fn absent() -> ListEventsResult fails { std.json.Bad } { fail mcp.wire.missing("ListEventsResult") }
+}
+
+@derive(std.Eq)
+pub struct PollEventsRequestParams {
+    /// Cap on the number of events returned.
+    pub max_events: Option<i64> = .None
+    /// Event type name.
+    pub name: str
+    /// Subscription arguments, valid against the event type's `inputSchema`.
+    pub arguments: Option<std.json.Value> = .None
+    /// Where to start. Absent is the same as `null`: start from now.
+    pub cursor: Option<str> = .None
+    /// Do not replay events older than this many milliseconds. Ignored when `cursor` is `null`.
+    pub max_age_ms: Option<i64> = .None
+    pub meta: Option<std.json.Value> = .None
+}
+
+/// Writes the fields without the braces.
+pub fn PollEventsRequestParams.put_fields(x: PollEventsRequestParams, mut out: [u8], mut at: u64, mut first: bool) {
+    mcp.wire.field_opt(mut out, mut at, mut first, "maxEvents", x.max_events)
+    mcp.wire.field(mut out, mut at, mut first, "name", x.name)
+    mcp.wire.field_opt(mut out, mut at, mut first, "arguments", x.arguments)
+    mcp.wire.field_opt(mut out, mut at, mut first, "cursor", x.cursor)
+    mcp.wire.field_opt(mut out, mut at, mut first, "maxAgeMs", x.max_age_ms)
+    mcp.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for PollEventsRequestParams {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        PollEventsRequestParams.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> PollEventsRequestParams fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> PollEventsRequestParams fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_max_events: Option<i64> = .None
+        let f_name: Option<str> = .None
+        let f_arguments: Option<std.json.Value> = .None
+        let f_cursor: Option<str> = .None
+        let f_max_age_ms: Option<i64> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "maxEvents") { f_max_events = p.decode<Option<i64>>()? }
+            else if std.json.key_eq(k, "name") { f_name = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "arguments") { f_arguments = .Some(p.decode<std.json.Value>()?) }
+            else if std.json.key_eq(k, "cursor") { f_cursor = p.decode<Option<str>>()? }
+            else if std.json.key_eq(k, "maxAgeMs") { f_max_age_ms = p.decode<Option<i64>>()? }
+            else if std.json.key_eq(k, "_meta") { f_meta = p.decode<Option<std.json.Value>>()? }
+            else { p.skip_value()? }
+        }
+        let .Some(v_name) = move f_name else { fail mcp.wire.missing("name") }
+        at = end
+        PollEventsRequestParams { max_events: move f_max_events, name: move v_name, arguments: move f_arguments, cursor: move f_cursor, max_age_ms: move f_max_age_ms, meta: move f_meta }
+    }
+    fn absent() -> PollEventsRequestParams fails { std.json.Bad } { fail mcp.wire.missing("PollEventsRequestParams") }
+}
+
+@derive(std.Eq)
+pub struct PollEventsResult {
+    pub events: Vec<EventOccurrence>
+    /// The position after the returned events. The client persists it.
+    pub cursor: Option<str> = .None
+    /// True when delivery started later than the supplied cursor: events were skipped.
+    pub truncated: bool
+    /// True when more events are available now: poll again immediately.
+    pub has_more: bool
+    /// Suggested wait before the next poll, in milliseconds, when `hasMore` is false.
+    pub next_poll_ms: i64
+    /// Extends MetaObject with additional result-specific fields. All key naming rules from `MetaObject` apply.
+    pub meta: Option<std.json.Value> = .None
+    /// Indicates the type of the result, which allows the client to determine how to parse the result object.
+    pub result_type: Option<str> = .None
+}
+
+/// Writes the fields without the braces.
+pub fn PollEventsResult.put_fields(x: PollEventsResult, mut out: [u8], mut at: u64, mut first: bool) {
+    mcp.wire.field(mut out, mut at, mut first, "events", x.events)
+    mcp.wire.field(mut out, mut at, mut first, "cursor", x.cursor)
+    mcp.wire.field(mut out, mut at, mut first, "truncated", x.truncated)
+    mcp.wire.field(mut out, mut at, mut first, "hasMore", x.has_more)
+    mcp.wire.field(mut out, mut at, mut first, "nextPollMs", x.next_poll_ms)
+    mcp.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+    mcp.wire.field_opt(mut out, mut at, mut first, "resultType", x.result_type)
+}
+
+impl std.Json for PollEventsResult {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        PollEventsResult.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> PollEventsResult fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> PollEventsResult fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_events: Option<Vec<EventOccurrence>> = .None
+        let f_cursor: Option<str> = .None
+        let f_truncated: Option<bool> = .None
+        let f_has_more: Option<bool> = .None
+        let f_next_poll_ms: Option<i64> = .None
+        let f_meta: Option<std.json.Value> = .None
+        let f_result_type: Option<str> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "events") { f_events = .Some(p.decode<Vec<EventOccurrence>>()?) }
+            else if std.json.key_eq(k, "cursor") { f_cursor = p.decode<Option<str>>()? }
+            else if std.json.key_eq(k, "truncated") { f_truncated = .Some(p.decode<bool>()?) }
+            else if std.json.key_eq(k, "hasMore") { f_has_more = .Some(p.decode<bool>()?) }
+            else if std.json.key_eq(k, "nextPollMs") { f_next_poll_ms = .Some(p.decode<i64>()?) }
+            else if std.json.key_eq(k, "_meta") { f_meta = p.decode<Option<std.json.Value>>()? }
+            else if std.json.key_eq(k, "resultType") { f_result_type = p.decode<Option<str>>()? }
+            else { p.skip_value()? }
+        }
+        let .Some(v_events) = move f_events else { fail mcp.wire.missing("events") }
+        let .Some(v_truncated) = move f_truncated else { fail mcp.wire.missing("truncated") }
+        let .Some(v_has_more) = move f_has_more else { fail mcp.wire.missing("hasMore") }
+        let .Some(v_next_poll_ms) = move f_next_poll_ms else { fail mcp.wire.missing("nextPollMs") }
+        at = end
+        PollEventsResult { events: move v_events, cursor: move f_cursor, truncated: move v_truncated, has_more: move v_has_more, next_poll_ms: move v_next_poll_ms, meta: move f_meta, result_type: move f_result_type }
+    }
+    fn absent() -> PollEventsResult fails { std.json.Bad } { fail mcp.wire.missing("PollEventsResult") }
+}
+
 /// The parameters of `tasks/cancel`.
 @derive(std.Eq)
 pub struct CancelTaskRequestParams {

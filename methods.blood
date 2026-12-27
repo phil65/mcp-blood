@@ -45,6 +45,10 @@ pub enum ServerCall {
     SetLevel(SetLevelRequestParams)
     /// `tasks/update`
     UpdateTask(UpdateTaskRequestParams)
+    /// `events/list`
+    ListEvents(PaginatedRequestParams)
+    /// `events/poll`
+    PollEvents(PollEventsRequestParams)
     /// Any other method, such as one of an extension.
     Other { method: str, params: std.json.Value }
 }
@@ -73,6 +77,8 @@ pub fn ServerCall.decode(method: str, params: Option<str>) -> ServerCall fails {
         "tasks/list" => .ListTasks(params_of<PaginatedRequestParams>(raw)?),
         "logging/setLevel" => .SetLevel(params_of<SetLevelRequestParams>(raw)?),
         "tasks/update" => .UpdateTask(params_of<UpdateTaskRequestParams>(raw)?),
+        "events/list" => .ListEvents(params_of<PaginatedRequestParams>(raw)?),
+        "events/poll" => .PollEvents(params_of<PollEventsRequestParams>(raw)?),
         _ => .Other { method: method.clone(), params: params_of<std.json.Value>(raw)? },
     }
 }
@@ -100,6 +106,8 @@ pub fn ServerCall.eras(method: str) -> (bool, bool) {
         "tasks/list" => (true, false),
         "logging/setLevel" => (true, false),
         "tasks/update" => (false, false),
+        "events/list" => (false, false),
+        "events/poll" => (false, false),
         _ => (false, false),
     }
 }
@@ -312,3 +320,9 @@ pub fn request_set_level(params: SetLevelRequestParams) -> Request<EmptyResult> 
 
 /// `tasks/update`
 pub fn request_update_task(params: UpdateTaskRequestParams) -> Request<EmptyResult> { Request<EmptyResult> { method: "tasks/update", params: std.json.encode(params) } }
+
+/// `events/list`
+pub fn request_list_events(params: PaginatedRequestParams) -> Request<ListEventsResult> { Request<ListEventsResult> { method: "events/list", params: std.json.encode(params) } }
+
+/// `events/poll`
+pub fn request_poll_events(params: PollEventsRequestParams) -> Request<PollEventsResult> { Request<PollEventsResult> { method: "events/poll", params: std.json.encode(params) } }

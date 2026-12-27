@@ -1,4 +1,4 @@
-"""Check the codecs: random valid values of every schema type, from both revisions, must survive
+"""Check the codecs: random valid values of every schema type, from both revisions and the events extension, must survive
 decode + encode.
 
     blood build --dev mcp.roundtrip.main -o build/roundtrip && python3 -I tools/roundtrip.py build/roundtrip [seed]
@@ -50,7 +50,7 @@ def make(r: random.Random, o: dict, defs: dict, depth: int = 0) -> object:
             need = k in o.get("required", [])
             if need or r.random() < max(0.15, 0.7 - depth * 0.12):
                 v = make(r, p, defs, depth + 1)
-                res[k] = Soft(v) if not need and (v == [] or (v is None and k == "_meta")) else v
+                res[k] = Soft(v) if not need and (v == [] or (v is None and (k == "_meta" or p.get("type") == ["null", "string"]))) else v
         if "properties" in o and r.random() < 0.2 and not o.get("additionalProperties"):
             res["zzUnknown"] = Soft({"a": [1, {"b": None}]})
         extra = o.get("additionalProperties")
@@ -102,7 +102,7 @@ def dump(value: object, **options: bool) -> str:
 def main() -> int:
     r = random.Random(int(sys.argv[2]) if len(sys.argv) > 2 else 1)
     cases = []
-    for revision in ("2025-11-25", "2026-07-28"):
+    for revision in ("2025-11-25", "2026-07-28", "events"):
         defs = json.loads((ROOT / f"schema/{revision}.json").read_text())["$defs"]
         cases += [(n, make(r, d, defs), revision) for n, d in defs.items() if f'"{n}" => again' in SOURCE and n != "ResourceContents" for _ in range(40)]
     text = "".join(f"{n}\t{dump(v, ensure_ascii=r.random() < 0.5)}\n" for n, v, _ in cases)

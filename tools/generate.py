@@ -1,5 +1,5 @@
 """Generate `schema.blood` (types and codecs), `methods.blood` (the methods of each side) and
-`examples/roundtrip.blood` (codec check) from the MCP schemas.
+`examples/roundtrip.blood` (codec check) from the schemas of MCP and its events extension.
 
     python3 -I tools/generate.py [--check]
 
@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 VALUE = "std.json.Value"
 BAD = "std.json.Bad"
 OLD, NEW = (json.loads((ROOT / f"schema/{v}.json").read_text())["$defs"] for v in ("2025-11-25", "2026-07-28"))
+EVENTS = json.loads((ROOT / "schema/events.json").read_text())["$defs"]
 
 ALIAS = {
     "RequestId": "jsonrpc.Id",
@@ -26,6 +27,7 @@ ALIAS = {
     "InputRequests": "std.Map<str, InputRequest>",
     "InputResponses": f"std.Map<str, {VALUE}>",
     "EnumSchema": "PrimitiveSchemaDefinition",
+    "EventCursor": "str",
     "GetTaskPayloadResult": VALUE,  # the result of the request the task is for
     # An older spelling of the untitled enum, told apart only by its optional `enumNames`.
     "LegacyTitledEnumSchema": "UntitledSingleSelectEnumSchema",
@@ -96,7 +98,7 @@ def merged() -> dict:
     # The tasks extension (io.modelcontextprotocol/tasks) adds this to subscriptions.
     out["SubscriptionFilter"]["properties"]["taskIds"] = {"type": "array", "items": {"type": "string"},
         "description": "The tasks to hear about (extension `io.modelcontextprotocol/tasks`)."}
-    out |= TASKS
+    out |= TASKS | events_extension()
     legacy = out["LegacyTitledEnumSchema"]["properties"]["enumNames"]
     out["UntitledSingleSelectEnumSchema"]["properties"]["enumNames"] = legacy
     return out
@@ -126,6 +128,19 @@ def tasks_extension() -> dict:
         "UpdateTaskRequest": {"type": "object", "properties": {"method": {"const": "tasks/update", "type": "string"},
                               "params": {"type": "object", "properties": params, "required": ["taskId", "inputResponses"]}}, "required": ["method", "params"]},
     }
+
+
+def events_extension() -> dict:
+    """The types of `io.modelcontextprotocol/events`, as far as polling needs them."""
+    out = {n: EVENTS[n] for n in ("EventDeliveryMode", "EventType", "EventOccurrence", "ListEventsRequest", "ListEventsResult",
+                                  "PollEventsRequestParams", "PollEventsRequest", "PollEventsResult")}
+    for name, d in out.items():
+        if "properties" in d:
+            # The library adds these to what it sends.
+            required = [k for k in d.get("required", []) if k not in ("_meta", "resultType")]
+            out[name] = d | {"required": required, "properties": {
+                k: EVENTS["EventCursor"] | p if p.get("$ref") == "#/$defs/EventCursor" else p for k, p in d["properties"].items()}}
+    return out
 
 
 def join(new: dict, old: dict | None) -> dict:
@@ -180,7 +195,7 @@ def base_type(p: dict, owner: str, key: str) -> str:
         name = ENUM_NAMES.get(key) or owner + pascal(key)
         EXTRA[name] = p
         return name
-    if key in ("_meta", "inputSchema", "outputSchema"):
+    if key in ("_meta", "inputSchema", "outputSchema", "payloadSchema"):
         return VALUE
     match t:
         case None:
@@ -421,7 +436,7 @@ def members(union: str) -> list[str]:
     for defs in (NEW, OLD):
         d = defs.get(union, {})
         out += [v["$ref"].rsplit("/", 1)[1] for v in d.get("anyOf", [])] or ([d["properties"] and "CancelledNotification"] if "properties" in d else [])
-    return list(dict.fromkeys(out + (["UpdateTaskRequest"] if union == "ClientRequest" else [])))
+    return list(dict.fromkeys(out + (["UpdateTaskRequest", "ListEventsRequest", "PollEventsRequest"] if union == "ClientRequest" else [])))
 
 
 for n in list(DEFS):  # parameters written inline need their types before `types()` runs
