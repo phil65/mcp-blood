@@ -16,6 +16,7 @@ priv struct State {
     calls: Map<u64, mcp.CallToolRequestParams> = Map.new()
     secret: Vec<u8> = []
     tasks: TaskState
+    events: mcp.Events
 }
 
 priv fn json<T: std.Json + std.Clone>(text: str) -> T {
@@ -58,6 +59,7 @@ priv fn tools() -> Vec<mcp.Tool> {
         tool("test_logging_tool", "Logs if the client wants it"),
         tool("test_trigger_tool_change", "Announces a change of the tools"),
         tool("test_trigger_prompt_change", "Announces a change of the prompts"),
+        tool("test_trigger_event", "Finishes a build, or rings the door if there is no `repo`", "'repo':{'type':'string'}"),
         tool("test_x_mcp_header", "Has parameters that are repeated in headers",
             "'region':{'type':'string','x-mcp-header':'Region'},'count':{'type':'integer','x-mcp-header':'Count'},'dry':{'type':'boolean','x-mcp-header':'Dry'},'query':{'type':'string'}"),
     ]
@@ -137,6 +139,7 @@ priv fn call_tool(mut s: State, req: mcp.Req, p: mcp.CallToolRequestParams, mut 
             mcp.text("Multiple content types test:"), image(),
             embedded("test://mixed-content-resource", "application/json", "{\"test\":\"data\",\"value\":123}"),
         ])),
+        "test_trigger_event" => trigger(mut s.events, k, p, mut server),
         "test_error_handling" => server.tool_error(k, "This tool intentionally returns an error for testing"),
         "test_tool_with_logging" | "test_tool_with_progress" | "test_reconnection" => {
             s.calls.insert(k, p.clone())
@@ -292,7 +295,7 @@ priv fn handle(mut s: State, move event: mcp.ServerEvent, mut server: mcp.Server
                 .ListPrompts(_) => server.reply(k, json<mcp.ListPromptsResult>("{'prompts':[{'name':'test_simple_prompt','description':'A prompt to test with'},{'name':'test_prompt_with_arguments','description':'A prompt to test with','arguments':[{'name':'arg1','required':true},{'name':'arg2','required':true}]},{'name':'test_prompt_with_embedded_resource','description':'A prompt to test with','arguments':[{'name':'resourceUri','required':true}]},{'name':'test_prompt_with_image','description':'A prompt to test with'},{'name':'test_input_required_result_prompt','description':'A prompt to test with'}],'ttlMs':300000,'cacheScope':'public'}"))
                 .GetPrompt(p) => prompt(req, p, mut server)
                 .Complete(_) => server.reply(k, json<mcp.CompleteResult>("{'completion':{'values':[],'total':0,'hasMore':false}}"))
-                _ => if !task_call(mut s.tasks, req, call, mut server) { server.reject(k, jsonrpc.RpcError.method_not_found_name(req.method)) }
+                _ => if !task_call(mut s.tasks, req, call, mut server) && !event_call(mut s.events, req, call, mut server) { server.reject(k, jsonrpc.RpcError.method_not_found_name(req.method)) }
             }
         }
         .Wake(req) => step(mut s, req, mut server)
@@ -309,10 +312,11 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         let secret: Vec<u8> = std.sys.Random.bytes(32) ?? []
-        let s = State { secret: secret.clone(), tasks: TaskState { tasks: mcp.Tasks.new(secret) } }
+        let s = State { secret: secret.clone(), tasks: TaskState { tasks: mcp.Tasks.new(secret) }, events: mcp.Events.new(secret) }
         let caps: mcp.ServerCapabilities = json("{'tools':{'listChanged':true},'prompts':{'listChanged':true},'resources':{'subscribe':true,'listChanged':true},'logging':{},'completions':{},'extensions':{'io.modelcontextprotocol/tasks':{}}}")
         let server = mcp.Server.new(mcp.Implementation { name: "everything-blood", version: "0.1.0" }, caps)
         let _ = try server.declare_tools(tools_and_tasks())
+        let _ = try s.events.declare(mut server, event_types())
         let ok = if args.len() > 0 {
             let port: u16 = (std.num.parse_u64(args[0]) ?? 3000).to_u16()
             std.sys.Stdio.eprintln("listening on http://localhost:$port/mcp")

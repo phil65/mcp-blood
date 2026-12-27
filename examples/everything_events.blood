@@ -1,0 +1,43 @@
+/// The events of the everything server: the tool `test_trigger_event` makes them happen.
+namespace mcp.everything
+
+/// What `build.finished` says.
+@derive(std.Json)
+priv struct Build { repo: str, ok: bool }
+
+/// Which ones a client wants.
+@derive(std.Json)
+priv struct BuildFilter { repo: Option<str> = .None }
+
+priv fn event_types() -> Vec<mcp.EventType> {
+    [
+        json("{'name':'build.finished','title':'Build finished','description':'A build has ended','delivery':['poll'],'inputSchema':{'type':'object','properties':{'repo':{'type':'string','x-mcp-header':'Repo'}}},'payloadSchema':{'type':'object','properties':{'repo':{'type':'string'},'ok':{'type':'boolean'}},'required':['repo','ok']}}"),
+        json("{'name':'door.rung','description':'Somebody is at the door','delivery':['poll'],'inputSchema':{'type':'object','additionalProperties':false},'payloadSchema':{'type':'object'}}"),
+    ]
+}
+
+/// Handles requests about events; `false` for all others.
+priv fn event_call(mut e: mcp.Events, req: mcp.Req, call: mcp.ServerCall, mut server: mcp.Server) -> bool {
+    if call is .PollEvents(p) && p.name == "build.finished" {
+        let filter: Result<BuildFilter, mcp.BadArguments> = try p.read()
+        match filter {
+            .Ok(f) => e.poll(mut server, req, p, { x =>
+                let repo = mcp.json_text(std.json.encode(x.data), "repo")
+                if f.repo.is_none() || f.repo == repo { .Some(x.clone()) } else { .None }
+            })
+            .Err(b) => server.reject(req.key, jsonrpc.RpcError.invalid_params(b.why))
+        }
+        return true
+    }
+    e.serve(mut server, req, call)
+}
+
+priv fn trigger(mut e: mcp.Events, k: u64, p: mcp.CallToolRequestParams, mut server: mcp.Server) {
+    let build: Result<BuildFilter, mcp.BadArguments> = try p.read()
+    let repo: str = if build is .Ok(b) { b.repo ?? "" } else { "" }
+    let id: Result<str, mcp.BadEvent> = if repo == "" { try e.emit(server, "door.rung", std.json.object().finish()) } else { try e.emit(server, "build.finished", Build { repo: repo.clone(), ok: true }) }
+    match id {
+        .Ok(i) => server.reply(k, mcp.text_result(i))
+        .Err(b) => server.tool_error(k, b.why)
+    }
+}
