@@ -50,8 +50,8 @@ names the types it takes from there.
 
 | Spec | URL | Targets | Code | Update check |
 |---|---|---|---|---|
-| MCP | https://modelcontextprotocol.io/specification/2026-07-28 | 2026-07-28, and 2025-11-25 back to 2024-11-05 | all | releases of `modelcontextprotocol/modelcontextprotocol` |
-| MCP conformance suite | https://github.com/modelcontextprotocol/conformance | v0.2.0 | `tools/conformance.py` | releases |
-| Tasks extension | https://github.com/modelcontextprotocol/ext-tasks | `09781e8` (2026-12-07) | `tasks.blood`, `client.blood` | commits on `specification/` |
-| Events extension (beta), polling only | https://github.com/modelcontextprotocol/ext-events/blob/main/specification/beta/events/events.mdx | `537c03d08` (2026-12-11) | `events.blood`, `client.blood`, `headers.blood`, `schema/events.json` | commits on `specification/` and `schema/` |
-| Authorization extensions | https://github.com/modelcontextprotocol/ext-auth | `7b5b697` (2026-12-07) | `oauth.blood` | commits on `specification/` |
+| MCP | https://modelcontextprotocol.io/specification/2026-07-28 | `LATEST` and `legacy_versions` in `rpc.blood` | all | releases of `modelcontextprotocol/modelcontextprotocol` |
+| MCP conformance suite | https://github.com/modelcontextprotocol/conformance | `SUITE` in `tools/conformance.py` | `tools/conformance.py` | releases |
+| Tasks extension | https://github.com/modelcontextprotocol/ext-tasks | commit in `.repodeck.toml` | `tasks.blood`, `client.blood` | commits on `specification/` |
+| Events extension (beta), polling only | https://github.com/modelcontextprotocol/ext-events/blob/main/specification/beta/events/events.mdx | commit in `.repodeck.toml` | `events.blood`, `client.blood`, `headers.blood`, `schema/events.json` | commits on `specification/` and `schema/` |
+| Authorization extensions | https://github.com/modelcontextprotocol/ext-auth | commit in `.repodeck.toml` | `oauth.blood` | commits on `specification/` |
