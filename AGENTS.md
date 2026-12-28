@@ -35,8 +35,8 @@ MCP servers and clients in Blood. `blood guide` prints the language guide.
 
 [`IDEAS.md`](IDEAS.md) holds what could be done next.
 
-`.repodeck.toml` lists the upstream sources to watch, with their pins, for
-[repodeck](https://github.com/phil65/repodeck).
+`.repodeck.toml` lists the upstream sources to watch, with their pins, and the recurring jobs with their steps
+(`[[tasks]]`, e.g. `sync-spec`: look there before a sync), for [repodeck](https://github.com/phil65/repodeck).
 
 ## Updating the schema
 
