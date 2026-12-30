@@ -12,7 +12,7 @@ fn start(command: Vec<str>, secrets: Vec<str>, config: mcp.ClientConfig) -> mcp.
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.tls.Live, http.DnsLookup } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.tls.Live, http.DnsLookup, tls.Unaudited } {
         let args = std.os.args()
         let secrets: Vec<str> = Vec.new()
         while args.len() > 1 && args[0] == "--env" {

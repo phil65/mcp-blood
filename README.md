@@ -4,20 +4,23 @@ The [Model Context Protocol](https://modelcontextprotocol.io) for [Blood](https:
 servers and clients, over stdio and HTTP, for every revision from 2024-11-05 to 2026-07-28. It passes the official
 [conformance suite](https://github.com/modelcontextprotocol/conformance) on both sides.
 
-An experiment, written against Blood 0.0.25, which still changes with every release.
+An experiment, written against Blood 0.0.28, which still changes with every release.
 
 ## Install
 
 In your `package.blood`, with the grants that Blood wants for what the library itself uses:
 
 ```blood
-deps: [Dep { name: "mcp", source: .Git { url: "https://github.com/phil65/mcp-blood", branch: "main" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }]
+deps: [
+    Dep { name: "mcp", source: .Git { url: "https://github.com/phil65/mcp-blood", branch: "main" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    Dep { name: "jsonrpc", source: .Blood }
+]
 grants: [
-    Grant { via: ["mcp", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-    Grant { via: ["mcp", "http.tls"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-    Grant { via: ["mcp", "http", "schedule"], caps: [.Clock] }
-    Grant { via: ["mcp", "http", "tls.io"], caps: [.Fs, .Net] }
-    Grant { via: ["mcp", "tls"], caps: [.Fs] }
+    Grant { source: .Blood, via: ["mcp", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Grant { source: .Blood, via: ["mcp", "http.tls"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Grant { source: .Blood, via: ["mcp", "http", "schedule"], caps: [.Clock] }
+    Grant { source: .Blood, via: ["mcp", "http", "tls.io"], caps: [.Fs, .Net] }
+    Grant { source: .Blood, via: ["mcp", "tls"], caps: [.Fs] }
 ]
 ```
 
@@ -84,6 +87,9 @@ mcp.Client.close(move client)
 example. `call_tool` and `await_task` cover tasks, `listen` waits for changes, `share` and `join` allow calls from
 several tasks at the same time, `stop_on` lets another task stop a call.
 
+A program that reaches servers over HTTP provides `http.DnsLookup`, `http.tls.Live` and `tls.Unaudited`, so it has `http`,
+`http.tls` and `tls` among its own `deps`, with the `caps` of their grants above. Blood then wants those three grants gone.
+
 ```sh
 blood build --dev mcp.list_tools.main -o build/list-tools
 build/list-tools https://learn.microsoft.com/api/mcp
@@ -109,8 +115,9 @@ Set `client.oauth = .Some(mcp.OAuth.new(config))`. When the server wants a token
 Covered: discovery, client ID metadata documents, dynamic registration, PKCE, refresh, step-up, DPoP, client
 credentials (secret or signed JWT), workload identity and enterprise-managed authorization.
 
-> **HTTPS uses Blood's own TLS** (`http.tls.Live`), whose authors call it "EARLY PRE-ALPHA and UNAUDITED. Do not use
-> in production." Do not send secrets you care about through it.
+> **HTTPS uses the TLS that the program provides** next to `http.tls.Live`, such as Blood's own,
+> `tls.Unaudited`, whose authors call it "EARLY PRE-ALPHA and UNAUDITED. Do not use in production." Do not send secrets
+> you care about through it.
 
 ## Events
 
