@@ -75,18 +75,19 @@ priv fn start_clear(move fd: std.os.Fd, move request: std.bytes.Bytes) -> Pipe n
         std.sys.Net.close_quiet(move fd)
         fail pipe_error(e)
     }
-    let raw = std.os.into_raw(move fd)
-    begin(new_pipe(raw, .None, .Some(std.os.from_raw(raw)), move request))?
+    let raw = fd.borrow().raw_fd()
+    begin(new_pipe(raw, .None, .Some(move fd), move request))?
 }
 
 priv fn start_tls(move fd: std.os.Fd, host: str, move request: std.bytes.Bytes) -> Pipe needs { std.sys.Net, std.sys.Clock, http.Tls } fails { CallError } {
-    let raw = std.os.into_raw(move fd)
-    let started: Result<http.TlsStream, http.ClientError> = try http.Tls.connect_start(raw.to_u64(), http.TlsConnectConfig { server_name: host.clone(), alpn_h2: false, timeout_ms: 15_000 })
+    let raw = fd.borrow().raw_fd()
+    let started = http.Tls.connect_start(move fd, http.TlsConnectConfig { server_name: host.clone(), alpn_h2: false, timeout_ms: 15_000 })
     match move started {
         .Err(e) => {
             // The descriptor stays ours when this fails.
-            std.sys.Net.close_quiet(std.os.from_raw(raw))
-            fail network(e)
+            let http.TlsConnectError { fd: returned, error } = move e
+            std.sys.Net.close_quiet(move returned)
+            fail network(error)
         }
         .Ok(s) => {
             let ready: Result<bool, http.ClientError> = try { http.Tls.handshake_within(s, .Some(15_000_000_000))?.is_some() }
@@ -253,11 +254,9 @@ priv fn wait_any(raws: [i32], ms: u64, full: Option<i32> = .None) -> bool needs 
     if move opened is .Ok(poller) {
         let ok = true
         for i in 0..raws.len() {
-            let fd = std.os.from_raw(raws[i])
             let want = std.sys.Interest.of(.Readable)
             if full == .Some(raws[i]) { want = want.with(.Writable) }
-            if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: i }, want)).is_err() { ok = false }
-            let _ = std.os.into_raw(move fd)
+            if (try std.sys.Poll.register(mut poller, raws[i], std.sys.Token { raw: i }, want)).is_err() { ok = false }
         }
         let events: Vec<std.sys.PollEvent> = Vec.new()
         if ok {

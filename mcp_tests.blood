@@ -562,7 +562,7 @@ test "a listener that fails is left alone for a moment" {
         let poller = std.sys.Poll.open()?
         defer { let _ = try std.sys.Poll.close(mut poller) }
         // No descriptor at all fails like a process that has none left.
-        let listener = std.os.from_raw(-1)
+        let .Some(listener) = std.os.Fd.virtual(0) else { fail std.sys.IoError { kind: .Invalid, path: "virtual fd" } }
         let from = std.sys.Clock.now()
         accept_all(listener, mut h, mut fds, mut writing, mut poller)
         let took = std.sys.Clock.now() - from
